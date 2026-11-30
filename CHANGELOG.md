@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] -- 2026-11-29
+
 ### Added
 - `tailscale_update_tailnet_settings` accepts `routeSelection` (`active-passive-failover`, `regional-routing`, `regional-routing-failover`, `magicroute`) and `adminConsoleSessionTimeoutMinutes` (0-43200, 0 disables it), two settings in Tailscale's published API spec that the tool did not expose. The spec now marks `regionalRoutingOn` read-only and says a PATCH should use `routeSelection` and must not send both. `regionalRoutingOn` is still accepted, but sending both is now refused before any request goes out.
 - `tailscale_set_log_stream_config` accepts `destinationType: "crowdstrike"` (CrowdStrike Next-gen SIEM through its HEC connector), which the spec's destination enum lists. It needs `url` + `token`, like the other SIEM destinations. The schema used to refuse it.
