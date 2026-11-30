@@ -766,6 +766,45 @@ describe("Tool handlers", () => {
       ) => Promise<unknown>;
       await assert.rejects(() => handler({}), { message: /No fields to update/ });
     });
+
+    it("sends routeSelection and adminConsoleSessionTimeoutMinutes, the settings Tailscale's spec added", async () => {
+      const { tailnetTools } = await import("./tools/tailnet.js");
+      const tool = findTool(tailnetTools, "tailscale_update_tailnet_settings");
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, { success: true });
+      };
+      const input = { routeSelection: "regional-routing-failover", adminConsoleSessionTimeoutMinutes: 0 };
+      assert.equal(tool.inputSchema.safeParse(input).success, true);
+      await (tool.handler as (input: Record<string, unknown>) => Promise<unknown>)(input);
+      // 0 is a real value (it disables the timeout), so it must reach the body.
+      assert.deepEqual(JSON.parse(capturedBody!), input);
+      for (const routeSelection of ["active-passive-failover", "regional-routing", "magicroute"]) {
+        assert.equal(tool.inputSchema.safeParse({ routeSelection }).success, true, routeSelection);
+      }
+      assert.equal(tool.inputSchema.safeParse({ routeSelection: "failover" }).success, false);
+      assert.equal(tool.inputSchema.safeParse({ adminConsoleSessionTimeoutMinutes: 43201 }).success, false);
+      assert.equal(tool.inputSchema.safeParse({ adminConsoleSessionTimeoutMinutes: -1 }).success, false);
+    });
+
+    it("refuses routeSelection together with the legacy regionalRoutingOn before any request", async () => {
+      // The spec: "A PATCH request must not specify both the regionalRoutingOn
+      // and routeSelection fields."
+      const { tailnetTools } = await import("./tools/tailnet.js");
+      let called = false;
+      globalThis.fetch = async () => {
+        called = true;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(tailnetTools, "tailscale_update_tailnet_settings").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(() => handler({ regionalRoutingOn: false, routeSelection: "magicroute" }), {
+        message: /routeSelection or regionalRoutingOn, not both/,
+      });
+      assert.equal(called, false);
+    });
   });
 
   describe("tailscale_update_webhook", () => {
@@ -4087,6 +4126,36 @@ describe("Tool handlers", () => {
       assert.equal(parsed.compressionFormat, "gzip");
       assert.ok(!("logType" in parsed), "logType belongs in the URL, not the body");
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("accepts crowdstrike, the destination Tailscale's API spec lists beside cribl, as url + token", async () => {
+      // The published spec's LogstreamEndpointConfiguration.destinationType enum
+      // carries crowdstrike (CrowdStrike Next-gen SIEM through its HEC
+      // connector); the schema used to refuse it before any request was sent.
+      const { logStreamingTools } = await import("./tools/log-streaming.js");
+      const tool = findTool(logStreamingTools, "tailscale_set_log_stream_config");
+      const input = {
+        logType: "configuration",
+        destinationType: "crowdstrike",
+        url: "https://ingest.example.crowdstrike.test/services/collector",
+        token: "cs-api-key",
+      };
+      assert.equal(tool.inputSchema.safeParse(input).success, true);
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = tool.handler as (input: Record<string, unknown>) => Promise<unknown>;
+      const result = (await handler(input)) as { ok: boolean };
+      assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+      const parsed = JSON.parse(capturedBody!);
+      assert.equal(parsed.destinationType, "crowdstrike");
+      assert.equal(parsed.token, "cs-api-key");
+      await assert.rejects(
+        handler({ logType: "configuration", destinationType: "crowdstrike", url: input.url }),
+        /destinationType 'crowdstrike' requires: token\./,
+      );
     });
   });
 

@@ -23,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `tailscale_update_tailnet_settings` accepts `routeSelection` (`active-passive-failover`, `regional-routing`, `regional-routing-failover`, `magicroute`) and `adminConsoleSessionTimeoutMinutes` (0-43200, 0 disables it), two settings in Tailscale's published API spec that the tool did not expose. The spec now marks `regionalRoutingOn` read-only and says a PATCH should use `routeSelection` and must not send both. `regionalRoutingOn` is still accepted, but sending both is now refused before any request goes out.
+- `tailscale_set_log_stream_config` accepts `destinationType: "crowdstrike"` (CrowdStrike Next-gen SIEM through its HEC connector), which the spec's destination enum lists. It needs `url` + `token`, like the other SIEM destinations. The schema used to refuse it.
+
+### Changed
+- **The oam floor moves from 0.21.1 to 0.22.0, so the `tailscale-mcp` launcher no longer runs the server on oam 0.21.1.** 0.22.0 is verified on the installed binary (`oam 0.22.0`) through the launcher with `TAILSCALE_MCP_RUNTIME=oam` and `OAM_BIN` pointing at it. A full MCP handshake (initialize, tools/list, resources/list, a `tailscale_tool_groups` call and a call with invalid arguments) lists all 98 tools and all 4 resources, and the session is byte-identical to the same session on Node. The same session gives identical output from `oam run bin/tailscale-mcp.mjs` (in-process), from `oam run src/index.ts` (no build step), and with `TAILSCALE_MCP_SANDBOX=1`. The sandbox integration suite passes on 0.22.0 (4/4), with an unlisted port refused and the launcher respawning its own oam, whose `process.execPath` is still the oam binary. `oam check src/index.ts` is clean. An oam below 0.22.0 is handled like any below-floor oam: Node under `auto`, an error under `TAILSCALE_MCP_RUNTIME=oam`. Run `oam self-update`.
+- The Yaw MCP floor moves to 1.1.18 (`YAW_MCP_MIN`, and the README's "Tested with Yaw MCP 1.1.18 or newer"). The `@yawlabs/mcp-compliance` range stays at `^0.20.4`, the range 1.1.18 still pins. This changes docs and release tooling only.
+- Dev dependencies: `@types/node` 26.6.11 (range `^26.6.11`), `esbuild` 0.28.2 (range `^0.28.2`). `npm audit` reports 0 vulnerabilities.
+
 ## [0.24.0] -- 2026-11-23
 
 ### Changed

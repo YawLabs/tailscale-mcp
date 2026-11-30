@@ -69,9 +69,9 @@ export const logStreamingTools = [
   {
     name: "tailscale_set_log_stream_config",
     description:
-      "Set the log streaming configuration for a specific log type. Configures where logs are sent (e.g. Axiom, Datadog, Splunk, Elasticsearch, S3).\n\n" +
+      "Set the log streaming configuration for a specific log type. Configures where logs are sent (e.g. Axiom, CrowdStrike, Datadog, Splunk, Elasticsearch, S3).\n\n" +
       "Per-destination required fields:\n" +
-      "- splunk / elastic / panther / cribl / datadog / axiom: url + token (user optional)\n" +
+      "- splunk / elastic / panther / cribl / crowdstrike / datadog / axiom: url + token (user optional; leave it unset for crowdstrike)\n" +
       "- s3: s3Bucket + s3Region + s3AuthenticationType, plus either (s3AccessKeyId + s3SecretAccessKey) for 'accesskey' auth or s3RoleArn for 'rolearn' auth. Call tailscale_create_aws_external_id first when using 'rolearn'.",
     annotations: {
       title: "Set log stream config",
@@ -85,7 +85,7 @@ export const logStreamingTools = [
         .enum(["configuration", "network"])
         .describe("The log type: 'configuration' for audit logs, 'network' for network flow logs"),
       destinationType: z
-        .enum(["splunk", "elastic", "panther", "cribl", "datadog", "axiom", "s3"])
+        .enum(["splunk", "elastic", "panther", "cribl", "crowdstrike", "datadog", "axiom", "s3"])
         .describe("The log streaming destination type"),
       url: z
         .string()
@@ -143,7 +143,7 @@ export const logStreamingTools = [
     }),
     handler: async (input: {
       logType: "configuration" | "network";
-      destinationType: "splunk" | "elastic" | "panther" | "cribl" | "datadog" | "axiom" | "s3";
+      destinationType: "splunk" | "elastic" | "panther" | "cribl" | "crowdstrike" | "datadog" | "axiom" | "s3";
       url?: string;
       token?: string;
       user?: string;
@@ -207,7 +207,9 @@ export const logStreamingTools = [
             `${wrongFields.join(", ")} can only be used with destinationType 's3', not '${input.destinationType}'.`,
           );
         }
-        // splunk / elastic / panther / cribl / datadog / axiom all need url + token.
+        // splunk / elastic / panther / cribl / crowdstrike / datadog / axiom all need
+        // url + token. crowdstrike is CrowdStrike Next-gen SIEM through its HEC
+        // connector (url ends in /services/collector).
         const missing: string[] = [];
         if (!input.url) missing.push("url");
         if (!input.token) missing.push("token");

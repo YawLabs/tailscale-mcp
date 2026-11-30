@@ -1,6 +1,14 @@
 import { z } from "zod";
 import { apiGet, apiPatch, apiPost, encPath, getTailnet } from "../api.js";
 
+/** TailnetSettings.routeSelection in Tailscale's published API spec. */
+export const ROUTE_SELECTIONS = [
+  "active-passive-failover",
+  "regional-routing",
+  "regional-routing-failover",
+  "magicroute",
+] as const;
+
 export const tailnetTools = [
   {
     name: "tailscale_get_tailnet_settings",
@@ -20,7 +28,7 @@ export const tailnetTools = [
   {
     name: "tailscale_update_tailnet_settings",
     description:
-      "Update tailnet settings (device approval, auto-updates, key expiry, HTTPS certificates, network flow logging, regional routing, posture identity collection).",
+      "Update tailnet settings (device approval, auto-updates, key expiry, HTTPS certificates, network flow logging, route selection, posture identity collection, admin console session timeout).",
     annotations: {
       title: "Update tailnet settings",
       readOnlyHint: false,
@@ -44,7 +52,18 @@ export const tailnetTools = [
         .optional()
         .describe("Which user roles can join external tailnets"),
       networkFlowLoggingOn: z.boolean().optional().describe("Whether network flow logging is enabled"),
-      regionalRoutingOn: z.boolean().optional().describe("Whether regional routing is enabled"),
+      regionalRoutingOn: z
+        .boolean()
+        .optional()
+        .describe(
+          "Legacy: whether regional routing is enabled. Tailscale's API now documents this as read-only and prefers routeSelection; it cannot be sent together with routeSelection.",
+        ),
+      routeSelection: z
+        .enum(ROUTE_SELECTIONS)
+        .optional()
+        .describe(
+          "Route selection algorithm: 'active-passive-failover' (formerly \"Failover\"), 'regional-routing', 'regional-routing-failover' (regional routing with in-region failover) or 'magicroute'. Supersedes regionalRoutingOn; do not send both.",
+        ),
       postureIdentityCollectionOn: z.boolean().optional().describe("Whether posture identity collection is enabled"),
       httpsEnabled: z
         .boolean()
@@ -55,6 +74,13 @@ export const tailnetTools = [
         .string()
         .optional()
         .describe("URL to the external ACL management system (shown in the admin console)"),
+      adminConsoleSessionTimeoutMinutes: z
+        .number()
+        .int()
+        .min(0)
+        .max(43200)
+        .optional()
+        .describe("Admin console session timeout for members of this tailnet, in minutes (0-43200; 0 disables it)"),
     }),
     handler: async (input: {
       devicesApprovalOn?: boolean;
@@ -64,11 +90,20 @@ export const tailnetTools = [
       usersRoleAllowedToJoinExternalTailnets?: "none" | "admin" | "member";
       networkFlowLoggingOn?: boolean;
       regionalRoutingOn?: boolean;
+      routeSelection?: (typeof ROUTE_SELECTIONS)[number];
       postureIdentityCollectionOn?: boolean;
       httpsEnabled?: boolean;
       aclsExternallyManagedOn?: boolean;
       aclsExternalLink?: string;
+      adminConsoleSessionTimeoutMinutes?: number;
     }) => {
+      // The API refuses a PATCH that carries both: routeSelection replaced the
+      // regionalRoutingOn boolean, which is now read-only in the spec.
+      if (input.regionalRoutingOn !== undefined && input.routeSelection !== undefined) {
+        throw new Error(
+          "Send routeSelection or regionalRoutingOn, not both. routeSelection supersedes regionalRoutingOn (e.g. routeSelection 'regional-routing').",
+        );
+      }
       const body: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(input)) {
         if (value !== undefined) body[key] = value;

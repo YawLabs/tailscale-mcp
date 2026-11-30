@@ -540,7 +540,7 @@ MCP Resources expose read-only data clients can browse without a tool call.
 | Tool | Description |
 |------|-------------|
 | `tailscale_get_tailnet_settings` | Get tailnet settings (HTTPS, device approval, key expiry, etc.) |
-| `tailscale_update_tailnet_settings` | Update tailnet settings (HTTPS certificates, approval, auto-updates, key expiry, posture, regional routing, network flow logging, external ACL management) |
+| `tailscale_update_tailnet_settings` | Update tailnet settings (HTTPS certificates, approval, auto-updates, key expiry, posture, route selection, network flow logging, external ACL management, admin console session timeout) |
 | `tailscale_get_contacts` | Get tailnet contacts |
 | `tailscale_set_contacts` | Set tailnet contacts |
 | `tailscale_resend_contact_verification` | Resend verification email for a contact |
@@ -615,7 +615,7 @@ the admin console. Set `TAILSCALE_OAUTH_TAILNET` to operate on one.
 |------|-------------|
 | `tailscale_list_log_stream_configs` | List log streaming configurations (both audit and network) |
 | `tailscale_get_log_stream_config` | Get log streaming config for a log type |
-| `tailscale_set_log_stream_config` | Set where logs are sent (Axiom, Datadog, Splunk, etc.) |
+| `tailscale_set_log_stream_config` | Set where logs are sent (Axiom, CrowdStrike, Datadog, Splunk, S3, etc.) |
 | `tailscale_delete_log_stream_config` | Delete a log streaming configuration |
 | `tailscale_get_log_stream_status` | Check if log streaming is delivering successfully |
 | `tailscale_create_aws_external_id` | Create/get the AWS external ID for S3 role-based log streaming (`reusable`, default true, returns the same ID until it is linked) |
