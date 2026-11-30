@@ -215,7 +215,7 @@ export const webhookTools = [
     // P7-C4-webhook-patch (scripts/lib/probe-plans/p7-c4-webhook-patch.mjs);
     // keep or remove the field according to its result.
     description:
-      "Update an existing webhook's subscriptions and/or endpoint URL. UNVERIFIED: Tailscale's API spec documents only `subscriptions` on this update, so a changed `endpointUrl` may be ignored while the call still succeeds -- confirm with tailscale_get_webhook afterwards, and if the URL did not change, create a new webhook and delete this one.",
+      "Update an existing webhook's subscriptions and/or endpoint URL. UNVERIFIED: Tailscale's API spec documents only `subscriptions` on this update, so a changed `endpointUrl` may be ignored while the call still succeeds -- confirm by reading the webhook back afterwards, and if the URL did not change, create a new webhook and delete this one.",
     annotations: {
       title: "Update webhook",
       readOnlyHint: false,

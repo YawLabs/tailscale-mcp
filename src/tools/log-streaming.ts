@@ -72,7 +72,7 @@ export const logStreamingTools = [
       "Set the log streaming configuration for a specific log type. Configures where logs are sent (e.g. Axiom, CrowdStrike, Datadog, Splunk, Elasticsearch, S3).\n\n" +
       "Per-destination required fields:\n" +
       "- splunk / elastic / panther / cribl / crowdstrike / datadog / axiom: url + token (user optional; leave it unset for crowdstrike)\n" +
-      "- s3: s3Bucket + s3Region + s3AuthenticationType, plus either (s3AccessKeyId + s3SecretAccessKey) for 'accesskey' auth or s3RoleArn for 'rolearn' auth. Call tailscale_create_aws_external_id first when using 'rolearn'.",
+      "- s3: s3Bucket + s3Region + s3AuthenticationType, plus either (s3AccessKeyId + s3SecretAccessKey) for 'accesskey' auth or s3RoleArn for 'rolearn' auth. Create the AWS external ID first (the AWS-external-ID tool) when using 'rolearn'.",
     annotations: {
       title: "Set log stream config",
       readOnlyHint: false,
@@ -268,7 +268,7 @@ export const logStreamingTools = [
   {
     name: "tailscale_create_aws_external_id",
     description:
-      "Create or get the AWS external ID Tailscale presents when assuming your IAM role for S3 log streaming. Put it in the role trust policy's sts:ExternalId condition, then check it with tailscale_validate_aws_trust_policy.",
+      "Create or get the AWS external ID Tailscale presents when assuming your IAM role for S3 log streaming. Put it in the role trust policy's sts:ExternalId condition, then check it with the AWS trust-policy validation tool.",
     annotations: {
       title: "Create AWS external ID",
       readOnlyHint: false,
