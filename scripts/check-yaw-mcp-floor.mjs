@@ -49,7 +49,7 @@ import { fileURLToPath } from "node:url";
 import { compareVersions, isMainModule, parseVersion } from "./lib/floor-version.mjs";
 
 /** The Yaw MCP release this server is tested with. Bump both together. */
-export const YAW_MCP_MIN = "1.1.13";
+export const YAW_MCP_MIN = "1.1.18";
 /** The @yawlabs/mcp-compliance range @yawlabs/mcp YAW_MCP_MIN pins. */
 export const YAW_MCP_COMPLIANCE_RANGE = "^0.20.4";
 
@@ -75,7 +75,7 @@ const SCANNED = ["README.md", "CLAUDE.md"];
  * followed by the "or newer" phrase, so history never matches: "Cutting
  * @yawlabs/mcp 1.0.17", "the one Yaw MCP 1.1.13 requires", "Yaw MCP keeps the
  * first 100,000 bytes", or `yaw-mcp set tailscale ...`. The optional "v" covers
- * "Yaw MCP v1.1.13 or newer".
+ * "Yaw MCP v1.1.18 or newer".
  */
 const CLAIM_RE = /\b(?:Yaw MCP|yaw-mcp)\s+v?(\d+\.\d+\.\d+)\s+or\s+(?:newer|later)\b/gi;
 
