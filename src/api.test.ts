@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 
 // We need to mock fetch before importing api module, so we use dynamic imports
 // and mock global.fetch
@@ -2117,31 +2117,44 @@ describe("API client", () => {
       //
       // Sequence: attempt 1 rejects (records the transport error, sleeps a
       // ~10ms backoff), attempt 2 answers 429 with a body that takes 400ms to
-      // arrive, against a 300ms budget. No fake timers and no jitter exposure:
-      // pinning the backoff base at 10ms leaves the headroom guard ~245ms of
-      // slack so it proceeds, and the 400ms drain then overshoots what remains
-      // of the budget by more than 150ms -- no jitter draw can flip either.
+      // arrive, against a 300ms budget. The guard must proceed and the drain
+      // must then overshoot, and on the real clock the first half was
+      // load-sensitive: everything before the guard (the backoff sleep firing
+      // late, the second stub call) is billed to `elapsed`, so a loaded runner
+      // could spend the guard's slack there and see the guard bail with the
+      // 429 itself instead. So `Date` is mocked: apiRequest measures time only
+      // through Date.now(), which now stands still until the drain moves it
+      // 400ms forward, putting the guard at elapsed 0 and the next top-of-loop
+      // check 100ms past the budget on every run. Real timers stay real, so
+      // the ~10ms backoff still sleeps; it just costs no budget.
       process.env.TAILSCALE_REQUEST_BUDGET_MS = "300";
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "10";
       // A streamed body rather than a sleep inside the mock: the delay has to
       // land in res.text(), below the headroom guard, not before the Response
-      // is handed back. Built as a ReadableStream and not an async generator --
-      // undici accepts either at runtime, but only ReadableStream is a BodyInit
-      // in the type definitions. Fresh per call, since a stream is single-use.
+      // is handed back. `pull` with a zero high-water mark runs only when
+      // res.text() reads, never at construction, so the clock moves inside the
+      // drain and nowhere earlier. Built as a ReadableStream and not an async
+      // generator -- undici accepts either at runtime, but only ReadableStream
+      // is a BodyInit in the type definitions. Fresh per call, since a stream
+      // is single-use.
       const slowBody = () =>
-        new ReadableStream<Uint8Array>({
-          async start(controller) {
-            await new Promise((r) => setTimeout(r, 400));
-            controller.enqueue(new TextEncoder().encode("rate limited"));
-            controller.close();
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              mock.timers.tick(400);
+              controller.enqueue(new TextEncoder().encode("rate limited"));
+              controller.close();
+            },
           },
-        });
+          { highWaterMark: 0 },
+        );
       let attempts = 0;
       globalThis.fetch = async () => {
         attempts++;
         if (attempts === 1) throw new Error("socket hang up");
         return new Response(slowBody(), { status: 429 });
       };
+      mock.timers.enable({ apis: ["Date"] });
       try {
         const res = await apiModule.apiGet("/test");
         assert.equal(res.ok, false);
@@ -2153,6 +2166,7 @@ describe("API client", () => {
         );
         assert.doesNotMatch(res.error ?? "", /socket hang up/);
       } finally {
+        mock.timers.reset();
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
@@ -2166,27 +2180,35 @@ describe("API client", () => {
       // a Response, and describeBudgetExhaustion checks it first, so the
       // message named the stale transport failure and dropped the 503.
       //
-      // Timing mirrors the 429 sibling above. Budget 300ms, so the gateway
-      // ceiling is 150ms; with a 10ms backoff base the 503's headroom check
-      // (~30ms elapsed plus a <=40ms predicted cost) passes with ample slack,
-      // and the 400ms body drain below that check then overshoots the 150ms
-      // ceiling, so the top-of-loop bail fires before attempt 3.
+      // Timing mirrors the 429 sibling above, mocked `Date` included. Budget
+      // 300ms, so the gateway ceiling is 150ms. The 503's headroom check
+      // charges elapsed plus delay plus the attempt's own duration, and on the
+      // real clock a loaded runner spent the whole 150ms before it (observed:
+      // "134ms + 145ms of 150ms"), so the check bailed with the 503 itself and
+      // the test saw status 503 instead of 0. With the clock frozen the check
+      // sees elapsed 0, attempt cost 0 and a <=40ms backoff, so it passes, and
+      // the 400ms the drain ticks then overshoots the 150ms ceiling, so the
+      // top-of-loop bail fires before attempt 3.
       process.env.TAILSCALE_REQUEST_BUDGET_MS = "300";
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "10";
       const slowBody = () =>
-        new ReadableStream<Uint8Array>({
-          async start(controller) {
-            await new Promise((r) => setTimeout(r, 400));
-            controller.enqueue(new TextEncoder().encode("unavailable"));
-            controller.close();
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              mock.timers.tick(400);
+              controller.enqueue(new TextEncoder().encode("unavailable"));
+              controller.close();
+            },
           },
-        });
+          { highWaterMark: 0 },
+        );
       let attempts = 0;
       globalThis.fetch = async () => {
         attempts++;
         if (attempts === 1) throw new Error("socket hang up");
         return new Response(slowBody(), { status: 503 });
       };
+      mock.timers.enable({ apis: ["Date"] });
       try {
         const res = await apiModule.apiGet("/test");
         assert.equal(res.ok, false);
@@ -2198,6 +2220,7 @@ describe("API client", () => {
         );
         assert.doesNotMatch(res.error ?? "", /socket hang up/);
       } finally {
+        mock.timers.reset();
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
