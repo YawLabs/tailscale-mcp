@@ -423,8 +423,8 @@ describe("Tool modules export correct counts", () => {
 });
 
 describe("tool names mentioned in descriptions", () => {
-  // Descriptions send an agent to other tools by name ("call tailscale_get_acl
-  // first"), and so do parameter describes. Nothing checked that those names
+  // Parameter describes send an agent to other tools by name ("The ETag from
+  // tailscale_get_acl"), and a description can name its own tool. Nothing checked that those names
   // exist: a rename, or a description written ahead of the tool it points at,
   // sends the agent to a call that fails as unknown. Swept over the text a
   // client actually receives -- the description and every `description` in the
@@ -457,23 +457,36 @@ describe("tool names mentioned in descriptions", () => {
 
   it("names only registered tools", () => {
     const unknown: string[] = [];
-    let inDescriptions = 0;
     let inSchemas = 0;
     for (const tool of everyTool) {
       const fromDescription = mentionsIn(tool.description);
       const schema = z.toJSONSchema(tool.inputSchema, { io: "input", unrepresentable: "any" });
       const fromSchema = schemaDescriptions(schema).flatMap(mentionsIn);
-      inDescriptions += fromDescription.length;
       inSchemas += fromSchema.length;
       for (const name of new Set([...fromDescription, ...fromSchema])) {
         if (!registered.has(name)) unknown.push(`${tool.name} -> ${name}`);
       }
     }
-    // Tripwires, one per source: a sweep whose extraction silently broke would
-    // otherwise pass by finding nothing to check.
-    assert.ok(inDescriptions > 5, `expected several tool names in descriptions, found ${inDescriptions}`);
+    // Tripwire: a sweep whose extraction silently broke would otherwise pass by
+    // finding nothing to check. Top-level descriptions no longer name other
+    // tools (pinned below), so the parameter describes carry the tripwire.
     assert.ok(inSchemas > 0, "expected at least one tool name in a parameter describe, found none");
     assert.deepEqual(unknown.sort(), [], `descriptions name tools that are not registered: ${unknown.join(", ")}`);
+  });
+
+  it("top-level descriptions do not name another registered tool", () => {
+    // @yawlabs/mcp-compliance flags a tool description that names another
+    // tool (security-tool-cross-reference), since that is how a poisoned tool
+    // steers an agent to a different one. Point at a related tool by what it
+    // does instead ("the restore-user tool"); parameter describes are not
+    // covered by that check and may still name a tool exactly.
+    const crossRefs: string[] = [];
+    for (const tool of everyTool) {
+      for (const name of new Set(mentionsIn(tool.description))) {
+        if (name !== tool.name && registered.has(name)) crossRefs.push(`${tool.name} -> ${name}`);
+      }
+    }
+    assert.deepEqual(crossRefs.sort(), []);
   });
 });
 
