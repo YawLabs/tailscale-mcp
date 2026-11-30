@@ -5,7 +5,7 @@ export const serviceTools = [
   {
     name: "tailscale_list_services",
     description:
-      "List all Tailscale Services in your tailnet. Services provide stable MagicDNS names and virtual IPs, decoupled from individual devices. Note: this MCP has no create-service tool. The API documents its Service PUT as create-or-update, but tailscale_update_service sends only the fields you pass, so do not use it to create one. Use the update/delete/approval tools here once the service exists.",
+      "List all Tailscale Services in your tailnet. Services provide stable MagicDNS names and virtual IPs, decoupled from individual devices. Note: this MCP has no create-service tool. The API documents its Service PUT as create-or-update, but the update-service tool sends only the fields you pass, so do not use it to create one. Use the update/delete/approval tools here once the service exists.",
     annotations: {
       title: "List services",
       readOnlyHint: true,
@@ -39,7 +39,7 @@ export const serviceTools = [
   {
     name: "tailscale_update_service",
     description:
-      "Update a Tailscale Service's configuration. UNVERIFIED body shape: this sends only the fields you pass via PUT, and whether Tailscale treats that PUT as a replace -- clearing fields you omitted, such as the service's ports or tags -- is not yet confirmed. Read the service with tailscale_get_service first and pass every field you want kept.",
+      "Update a Tailscale Service's configuration. UNVERIFIED body shape: this sends only the fields you pass via PUT, and whether Tailscale treats that PUT as a replace -- clearing fields you omitted, such as the service's ports or tags -- is not yet confirmed. Read the service with the get-service tool first and pass every field you want kept.",
     annotations: {
       title: "Update service",
       readOnlyHint: false,

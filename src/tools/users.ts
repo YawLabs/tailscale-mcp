@@ -89,7 +89,7 @@ export const userTools = [
   {
     name: "tailscale_suspend_user",
     description:
-      "Suspend a user, immediately revoking their access to the tailnet. Their devices will be disconnected. Can be reversed with tailscale_restore_user.",
+      "Suspend a user, immediately revoking their access to the tailnet. Their devices will be disconnected. Can be reversed with the restore-user tool.",
     annotations: {
       title: "Suspend user",
       readOnlyHint: false,

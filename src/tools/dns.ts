@@ -132,7 +132,7 @@ export const dnsTools = [
   {
     name: "tailscale_set_dns_preferences",
     description:
-      "Set DNS preferences for your tailnet, such as enabling or disabling MagicDNS. The API reference says enabling can fail when the tailnet has no nameservers; if it does, add one with tailscale_set_nameservers first.",
+      "Set DNS preferences for your tailnet, such as enabling or disabling MagicDNS. The API reference says enabling can fail when the tailnet has no nameservers; if it does, add one with the set-nameservers tool first.",
     annotations: {
       title: "Set DNS preferences",
       readOnlyHint: false,

@@ -254,7 +254,7 @@ export const aclTools = [
   {
     name: "tailscale_get_acl",
     description:
-      "Get the current ACL policy for your tailnet. Returns the raw policy text with original formatting preserved, including comments and trailing commas (HuJSON). Also returns an ETag -- you must pass it to tailscale_update_acl to safely update the policy.",
+      "Get the current ACL policy for your tailnet. Returns the raw policy text with original formatting preserved, including comments and trailing commas (HuJSON). Also returns an ETag; the ACL update tool requires it, so keep it for a safe update of the policy.",
     annotations: {
       title: "Get ACL policy",
       readOnlyHint: true,
@@ -303,7 +303,7 @@ export const aclTools = [
   {
     name: "tailscale_update_acl",
     description:
-      "Update the ACL policy for your tailnet. Accepts the full policy as a string to preserve formatting, comments, and trailing commas (HuJSON). You MUST pass the ETag from tailscale_get_acl to prevent overwriting concurrent changes, or `ts-default` for the first write to a tailnet nobody has edited yet. Always get the current ACL first, make targeted edits to the text, and pass the full modified text back.",
+      "Update the ACL policy for your tailnet. Accepts the full policy as a string to preserve formatting, comments, and trailing commas (HuJSON). The `etag` from the get-ACL tool is required, to prevent overwriting concurrent changes -- or `ts-default` for the first write to a tailnet nobody has edited yet. Always get the current ACL first, make targeted edits to the text, and pass the full modified text back.",
     annotations: {
       title: "Update ACL policy",
       readOnlyHint: false,
@@ -422,7 +422,7 @@ export const aclTools = [
   {
     name: "tailscale_diff_acl_access",
     description:
-      "Answer 'who loses access?' before applying an ACL change. Compares the CURRENT policy against a proposed one and reports, per user, which destinations they gain and lose. Run this before tailscale_update_acl -- validate_acl only checks syntax and the policy's own tests block, so a policy with no tests validates clean while revoking everyone. " +
+      "Answer 'who loses access?' before applying an ACL change. Compares the CURRENT policy against a proposed one and reports, per user, which destinations they gain and lose. Run this before the ACL update tool -- ACL validation only checks syntax and the policy's own tests block, so a policy with no tests validates clean while revoking everyone. " +
       "LIMITS, all reported in the response rather than left to be discovered. It compares USER principals only, so a revocation that runs through a tag or group can show a clean diff, and an empty result is never proof a change is safe. Posture DEFINITION changes ARE detected: posture names are resolved to their rules, so tightening `posture:corp` shows as a change -- except when a preview omits the definitions map, where it falls back to comparing names. It costs two preview requests per user, so it checks the first 25 by default and stops starting new users after 60 seconds (a user whose previews are already in flight still finishes); either way it sets `truncated`, reports how many were skipped, and says which limit stopped it. Users whose preview fails are listed in `failed` and excluded from the compared count -- a failure is never reported as lost access, and if nothing could be compared the call fails rather than returning an empty diff. A refused credential (a 401 that survives one retry, or a 403) stops the run early: comparisons already finished are kept, `stoppedOnAuthFailure` is set, and users not reached count as not checked.",
     annotations: {
       title: "Diff ACL access",

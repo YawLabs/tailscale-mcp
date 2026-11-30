@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Tool descriptions no longer name other tools by their registered names (19 cross-references across the ACL, DNS, key, OAuth-app, user, org-tailnet, webhook, service and log-streaming tools, plus the `tailscale_tool_groups` example) and no longer use "you must" phrasing (`tailscale_delete_tailnet`, `tailscale_get_acl`, `tailscale_update_acl`). The guidance is unchanged -- each now describes the related tool by what it does -- and the destructive-tool warnings are kept as plain statements of consequence. `@yawlabs/mcp-compliance` 0.21.4 flagged both as optional `security-tool-cross-reference` / `security-tool-description-poisoning` failures; the grade goes from A (98) to A (100).
+
 ## [0.25.0] -- 2026-11-29
 
 ### Added

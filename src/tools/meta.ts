@@ -287,7 +287,7 @@ export function buildMetaTools(state: CatalogState): ReadonlyArray<MetaTool> {
       name: "tailscale_tool_groups",
       description:
         "Explain which of this server's tools are available and why. Call this FIRST when a Tailscale tool you expected is missing, instead of assuming the capability does not exist -- tools can be withheld by configuration, and the fix is usually one environment variable. " +
-        "Pass `toolName` to ask about one specific tool (e.g. 'tailscale_delete_device'): the answer distinguishes 'no such tool exists' -- where you should find another approach -- from 'it exists but its group is not loaded' and 'it exists and loaded but writes are withheld there', both of which the operator can enable and neither of which you should work around. " +
+        "Pass `toolName` to ask about one specific tool (its full registered name, as tools/list shows it): the answer distinguishes 'no such tool exists' -- where you should find another approach -- from 'it exists but its group is not loaded' and 'it exists and loaded but writes are withheld there', both of which the operator can enable and neither of which you should work around. " +
         "With no arguments it lists every group with its availability and, where something is withheld, the exact environment change that would restore it. Always available regardless of filters.",
       annotations: {
         title: "Explain available tools",
