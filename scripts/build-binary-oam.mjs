@@ -7,7 +7,9 @@
 // ~57.7 MB, working, with bytecode embedded.
 //
 // This script ONLY reads node_modules (via esbuild's resolver) and writes to
-// build-tmp/ and bin/<target>/. It does NOT mutate package.json,
+// build-tmp/ and bin/<target>/ -- plus oam/, the bytecode cache `oam compile`
+// itself creates in the working directory (gitignored; reused across builds,
+// not cleaned). It does NOT mutate package.json,
 // package-lock.json, src/, or node_modules, and it never runs `npm install`.
 //
 // What this does NOT change: the npm package. `dist/index.js` keeps its node

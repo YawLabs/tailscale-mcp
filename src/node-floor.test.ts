@@ -190,12 +190,22 @@ describe("Node engine floor", () => {
       oam?: string;
     }) => string | null;
 
-    const floor = declaredFloor().join(".");
+    const [major, minor, patch] = declaredFloor();
+    const floor = `${major}.${minor}.${patch}`;
     assert.equal(nodeFloorFailure({ node: floor }), null, "the floor itself must be accepted");
-    assert.equal(nodeFloorFailure({ node: "22.14.0" }), null);
-    assert.equal(nodeFloorFailure({ node: "20.19.4" }), null);
-    // Sub-floor on each of the three parts.
-    for (const version of ["20.10.0", "20.0.0", "18.20.8"]) {
+    // Above the floor on each of the three parts -- derived from the floor, so
+    // a floor bump cannot leave these naming versions that are now sub-floor.
+    for (const version of [`${major}.${minor}.${patch + 1}`, `${major}.${minor + 1}.0`, `${major + 2}.0.0`]) {
+      assert.equal(nodeFloorFailure({ node: version }), null, `Node ${version} is above ${floor} and must be accepted`);
+    }
+    // Below the floor on each of the three parts (a part already at 0 has no
+    // version below it on that part).
+    const below = [
+      ...(patch > 0 ? [`${major}.${minor}.${patch - 1}`] : []),
+      ...(minor > 0 ? [`${major}.${minor - 1}.${patch}`] : []),
+      `${major - 1}.${minor}.${patch}`,
+    ];
+    for (const version of below) {
       const message = nodeFloorFailure({ node: version });
       assert.ok(message, `Node ${version} is below ${floor} and must be refused`);
       assert.match(message, new RegExp(`needs Node ${floor.replace(/\./g, "\\.")} or newer`));

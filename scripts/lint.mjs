@@ -282,10 +282,16 @@ if (run.error) {
 const crashed = run.signal !== null || (run.status ?? 0) >= 0xc0000000;
 if (crashed) {
   const how = run.signal ? `killed by ${run.signal}` : `crashed with 0x${(run.status >>> 0).toString(16)}`;
+  // Read, not hardcoded: a literal "2.5.4, the version this repo installs" went
+  // stale the moment the lockfile moved.
+  let installed = "unknown";
+  try {
+    installed = installedBiomeVersion();
+  } catch {}
   console.error(
     `[lint] biome ${how} (${binary}).\n` +
-      "Some Windows ARM64 biome builds crash exactly like this -- 2.5.4, the version this repo\n" +
-      "installs, is one of them, while 2.4.16 and 2.5.13 are not -- which is why this script\n" +
+      "Some Windows ARM64 biome builds crash exactly like this -- 2.5.4 is one of them, while\n" +
+      `2.4.16 and 2.5.13 are not; this repo installs ${installed} -- which is why this script\n` +
       "routes that host through the x64 build by default. Check the YAWLABS_BIOME_BIN /\n" +
       "YAWLABS_BIOME_NATIVE overrides.",
   );

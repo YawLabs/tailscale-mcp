@@ -196,7 +196,8 @@ nothing.
 **The baseline is the current release, resolved at run time.** The harness
 asks git for the newest stable `vX.Y.Z` tag reachable from `HEAD` (`git tag
 --merged HEAD --sort=-v:refname`, rc and other pre-release tags skipped -- the
-same definition `release.sh` uses for the previous release) and refuses a
+same tag set `release.sh` reads for the previous release, in both
+`changelog_prev_tag` and step 6's release-notes range) and refuses a
 build whose `package.json` version is anything else. A CURRENT arm is meant to
 show what users of the shipped package get today, so the baseline has to move
 when a release ships. It used to be a version written into the harness
@@ -357,8 +358,8 @@ The `overrides` block in `package.json` raises the floor of five *transitive* de
 
 `release.sh` publishes npm, the GitHub release and the MCP Registry entry only. The standalone binaries and the Scoop/Homebrew manifests are a separate, manual maintainer step, run after the release exists:
 
-1. Per target, build and stage: `npm run build:binary:oam` (set `TAILSCALE_MCP_BINARY_TARGET=<platform>-<arch>` for a cross-build), then `node scripts/stage-release-asset.mjs` with the same target. That writes `dist-release/<cmd>-<platform>-<arch>[.exe]` and its `.sha256` sidecar. The manifests need `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64` and `linux-x64`.
-2. Attach every asset and sidecar to the release: `gh release upload v<version> dist-release/*`.
+1. Per target, build and stage: `npm run build:binary:oam` (set `TAILSCALE_MCP_BINARY_TARGET=<platform>-<arch>` for a cross-build), then `node scripts/stage-release-asset.mjs` with the same target. That writes `dist-release/<cmd>-<platform>-<arch>[.exe]` and its `.sha256` sidecar. The manifests need `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64` and `linux-x64`; any other target is refused unless it is the build host's own. A native build is run with `--version` and refused unless it reports `package.json`'s version (a cross-build cannot be run, so rebuild those deliberately). `dist-release/.staged-version` records the version staged there: the first stage for a new version clears everything left from an earlier one, and later targets for the same version accumulate.
+2. Attach every asset and sidecar to the release: `gh release upload v<version> dist-release/*` (the glob skips the `.staged-version` dotfile). Check `ls dist-release` first: it should hold exactly the five targets above, each with its sidecar.
 3. `node scripts/update-manifests.mjs --version <version> [--push]` reads the sidecars back from the release and rewrites `bucket/tailscale-mcp.json` in the scoop-yaw checkout and `Formula/tailscale-mcp.rb` in the homebrew-yaw checkout. They default to `~/yaw/scoop-yaw` and `~/yaw/homebrew-yaw`; override with `--scoop-dir` / `--homebrew-dir` or `YAW_SCOOP_DIR` / `YAW_HOMEBREW_DIR`. Without `--push` it writes the files and prints the git commands; with it, it pulls, commits and pushes both over the `~/.ssh/gh_woods` key.
 
 ## License

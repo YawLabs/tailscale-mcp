@@ -20,8 +20,15 @@
 #   - jq (the server.json version sync in step 3)
 # =============================================================================
 
-set -euo pipefail
-trap 'echo -e "\n\033[0;31m  ✗ Release failed at line $LINENO (exit code $?)\033[0m"' ERR
+# -E (errtrace): without it the ERR trap is NOT inherited by shell functions,
+# so a failure inside one (promote_changelog, npm_version_live's callers,
+# mcp_bounded...) exited via set -e with no "failed at line" message at all.
+# Commands guarded by if / || / && do not fire it, with or without -E. The
+# BASH_SUBSHELL guard prints the message once, from the top-level shell: a
+# failing $(...) or ( ... ) would otherwise report in the subshell and again
+# in the parent.
+set -Eeuo pipefail
+trap '__rc=$?; if [ "$BASH_SUBSHELL" -eq 0 ]; then echo -e "\n\033[0;31m  ✗ Release failed at line $LINENO (exit code $__rc)\033[0m"; fi' ERR
 
 # ---- Helpers ----
 RED='\033[0;31m'
@@ -77,9 +84,11 @@ changelog_dash() {
 
 # The tag this release is compared against: the newest STABLE vX.Y.Z tag
 # reachable from HEAD other than this release's own (a re-run after tagging
-# must not compare the version with itself). Same stable-only definition as
-# compute_prev_tag, so the CHANGELOG range and compare link never start from an
-# rc tag while the release-notes fallback skips it. Empty on a first release.
+# must not compare the version with itself). Same tag set as step 6's
+# PREV_TAG (`git tag --merged HEAD`, stable tags only via stable_tags), so the
+# CHANGELOG range and compare link never start from an rc tag or a tag off
+# HEAD's history while the release-notes fallback skips it. Empty on a first
+# release.
 # One helper, tested by --self-test: three expectations at the self-test block
 # pin its behavior, so the definition cannot drift between the two callers.
 # src/fullpass-release.test.ts runs --self-test on every `npm test`, so the
@@ -401,10 +410,27 @@ assert_release_branch() {
   fi
 }
 
+# HEAD must contain origin/main before anything is bumped, committed or
+# tagged. Without this a local main that is behind (or diverged from) origin
+# ran the whole lint + test pass, got its bump commit and tag made, and only
+# then had `git push origin main` rejected as a non-fast-forward -- leaving a
+# local bump commit and tag to unwind before the re-run. Fetched fresh on every
+# call (same `origin` remote and transport the push below uses), never cached.
+# Only on main: the TAILSCALE_MCP_RELEASE_ALLOW_NONMAIN path does not push main.
+assert_up_to_date_with_origin() {
+  [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || return 0
+  git fetch --quiet origin main \
+    || fail "git fetch origin main failed -- cannot confirm HEAD contains origin/main. Fix remote access and re-run."
+  if ! git merge-base --is-ancestor origin/main HEAD; then
+    fail "HEAD does not contain origin/main ($(git rev-parse --short origin/main)) -- local main is behind or diverged. Pull/rebase first, then re-run."
+  fi
+}
+
 # Workstation only, like the commit/tag/push it protects: CI mode never
 # commits, tags or pushes, and a tag-triggered checkout is a detached HEAD.
 if [ "$IS_CI" != "true" ]; then
   assert_release_branch
+  assert_up_to_date_with_origin
 fi
 
 # The npm package name -- fixed for the life of a release, so it is read once,
@@ -439,13 +465,17 @@ fi
 # the release, and the test step runs that half too (src/yaw-mcp-floor.test.ts).
 # A newer @yawlabs/mcp on npm is only a WARNING -- nothing at runtime reads this
 # floor -- so it prints and the release continues. Offline it says so and passes.
-echo ""
-YAW_FLOOR_OUT=$(node scripts/check-yaw-mcp-floor.mjs 2>&1) || { echo "$YAW_FLOOR_OUT"; fail "Yaw MCP floor drift -- see above."; }
-echo "$YAW_FLOOR_OUT"
-if echo "$YAW_FLOOR_OUT" | grep -q "WARNING"; then
-  warn "Yaw MCP floor is behind the latest @yawlabs/mcp -- continuing"
-else
-  info "Yaw MCP floor has no drift"
+# Guarded by [ -f ] exactly like the oam check above, so both floor checks
+# behave the same in a checkout that drops one of them.
+if [ -f scripts/check-yaw-mcp-floor.mjs ]; then
+  echo ""
+  YAW_FLOOR_OUT=$(node scripts/check-yaw-mcp-floor.mjs 2>&1) || { echo "$YAW_FLOOR_OUT"; fail "Yaw MCP floor drift -- see above."; }
+  echo "$YAW_FLOOR_OUT"
+  if echo "$YAW_FLOOR_OUT" | grep -q "WARNING"; then
+    warn "Yaw MCP floor is behind the latest @yawlabs/mcp -- continuing"
+  else
+    info "Yaw MCP floor has no drift"
+  fi
 fi
 
 RESUMING=false
@@ -562,11 +592,18 @@ fi
 # previous version and gets 400 "cannot publish duplicate version".
 # Idempotent: the inner if skips the write when server.json is already in
 # sync, so a clean re-run produces no working-tree dirt.
+# Both fields are compared: a server.json whose top-level .version was synced
+# by hand but whose .packages[0].version was not is exactly what the registry
+# would then publish pointing at the old npm version. The rewrite goes through
+# mktemp so a jq failure leaves server.json untouched and no stray temp file
+# in the tree (the resume clean check would otherwise trip on it).
 if [ -f server.json ]; then
-  CURRENT_SERVER_VERSION=$(jq -r '.version' server.json 2>/dev/null || echo "")
-  if [ "$CURRENT_SERVER_VERSION" != "$VERSION" ]; then
-    jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp
-    mv server.tmp server.json
+  SERVER_VERSIONS=$(jq -r '"\(.version)|\(.packages[0].version)"' server.json 2>/dev/null || echo "")
+  if [ "$SERVER_VERSIONS" != "${VERSION}|${VERSION}" ]; then
+    SERVER_TMP=$(mktemp)
+    jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > "$SERVER_TMP" \
+      || { rm -f "$SERVER_TMP"; fail "server.json version sync failed (jq) -- server.json left unchanged"; }
+    mv "$SERVER_TMP" server.json
     info "server.json synced to $VERSION"
   fi
 fi
@@ -588,6 +625,8 @@ else
   # pre-flight check ran before lint and the test suite, and the push below
   # targets main unless the override is set.
   assert_release_branch
+  # Re-fetched here too: origin/main can move during the lint + test minutes.
+  assert_up_to_date_with_origin
 
   # CHANGELOG.md is in BOTH lists: promote_changelog above (and only above)
   # dirties it, so a changelog-only tree that the guard below did not see would
@@ -769,8 +808,11 @@ step 6 "Create GitHub release"
 # top of this script): prefilters to strict X.Y.Z tags so a pre-release like
 # v0.13.0-rc.1 can't be picked as the predecessor of a stable release. `|| true`
 # keeps set -e happy on a first release, where the tag list has no match and
-# the helper's grep exits non-zero.
-PREV_TAG=$(git tag --sort=-v:refname | compute_prev_tag "$VERSION" || true)
+# the helper's grep exits non-zero. --merged HEAD, as in changelog_prev_tag:
+# a stable tag on another branch (a hotfix line) is not this release's
+# predecessor, and without the filter the fallback notes range could start
+# from it while the CHANGELOG range did not.
+PREV_TAG=$(git tag --merged HEAD --sort=-v:refname | compute_prev_tag "$VERSION" || true)
 NOTES=$(release_notes "$PREV_TAG")
 
 if gh release view "v${VERSION}" >/dev/null 2>&1; then
@@ -971,65 +1013,108 @@ else
   SMOKE_DIR=$(mktemp -d)
   (
     cd "$SMOKE_DIR"
-    # Registry propagation can lag well past a minute after publish succeeds,
-    # and `npm view` and `npx` may hit different CDN paths. Retry the actual
-    # smoke (the npx invocation itself) with a budget generous enough to
-    # outlast realistic propagation: 60 attempts 10s apart, so 10min of sleeps
-    # plus each npx run. Typical case completes in < 30s.
-    ATTEMPTS=60
+    # The npm propagation gate above has normally already seen the version
+    # served, so this budget only covers npx's own CDN path catching up:
+    # 12 attempts 10s apart (~2 min of sleeps plus each npx run). When the
+    # gate timed out or was skipped, a still-missing version fails here and
+    # the re-run resumes from this step. Typical case completes first try.
+    ATTEMPTS=12
     SLEEP_SECONDS=10
     SMOKE_OUTPUT=""
+    SMOKE_ERR="$SMOKE_DIR/npx-stderr.log"
     STARTED_AT=$(date +%s)
     for i in $(seq 1 $ATTEMPTS); do
       # PKG_NAME (derived from package.json above, not hardcoded) so renaming
       # the package doesn't leave this smoke test probing the old name.
-      if SMOKE_OUTPUT=$(npx -y "${PKG_NAME}@${VERSION}" --version 2>/dev/null); then
+      # stderr goes to a file, overwritten each attempt, so a real failure
+      # (crash, missing file in the tarball) is shown below rather than hidden
+      # behind "waiting" lines.
+      if SMOKE_OUTPUT=$(npx -y "${PKG_NAME}@${VERSION}" --version 2>"$SMOKE_ERR") && [ "$SMOKE_OUTPUT" = "$VERSION" ]; then
         echo "  npx output: $SMOKE_OUTPUT (after $(( $(date +%s) - STARTED_AT ))s)"
         break
       fi
-      echo "  Waiting for ${PKG_NAME}@${VERSION} to be installable via npx (attempt $i/$ATTEMPTS, ${SLEEP_SECONDS}s)..."
-      sleep $SLEEP_SECONDS
+      if [ "$i" -lt "$ATTEMPTS" ]; then
+        echo "  Waiting for ${PKG_NAME}@${VERSION} to be installable via npx (attempt $i/$ATTEMPTS, ${SLEEP_SECONDS}s)..."
+        sleep $SLEEP_SECONDS
+      fi
     done
     if [ "$SMOKE_OUTPUT" != "$VERSION" ]; then
-      echo "Expected $VERSION, got '$SMOKE_OUTPUT' after $ATTEMPTS attempts ($(( $(date +%s) - STARTED_AT ))s)" >&2
+      echo "Expected $VERSION, got '$SMOKE_OUTPUT' after $ATTEMPTS attempts ($(( $(date +%s) - STARTED_AT ))s). stderr of the last attempt:" >&2
+      cat "$SMOKE_ERR" >&2 2>/dev/null || true
       exit 1
     fi
-  ) || fail "Smoke test failed -- published package does not respond to --version with $VERSION"
+  ) || { rm -rf "$SMOKE_DIR"; fail "Smoke test failed -- published package does not respond to --version with $VERSION"; }
   rm -rf "$SMOKE_DIR"
   info "Smoke test passed"
 
-  # mcp-publisher binary cached at ~/.local/bin. Pinned to "latest" upstream;
-  # if the registry's CLI introduces a breaking change, the next release will
-  # surface it. The OS/arch detection handles Linux, macOS, and Git Bash on
-  # Windows (MINGW/MSYS uname -s starts with "mingw" / "msys").
-  MP="${MCP_PUBLISHER:-$HOME/.local/bin/mcp-publisher}"
+  # mcp-publisher is PINNED, not "latest": a pinned version is what the
+  # registry-error matching below was checked against, and a pinned SHA-256 is
+  # what makes the download verifiable. Bump MCP_PUBLISHER_VERSION and the
+  # hashes together, deliberately. The hashes are copied from that release's
+  # registry_<v>_checksums.txt (which upstream signs with cosign:
+  # registry_<v>_checksums.txt.sigstore.json); embedding them here means a
+  # tampered or swapped release asset fails the check instead of being trusted
+  # because it came from the same place as its checksum. (Probed 2026-12-08:
+  # the release has no GitHub artifact attestations -- `gh attestation verify`
+  # 404s -- so the embedded hash is the provenance check.) 1.8.9 is the newest
+  # version used for a release from this workstation; upstream was at 1.8.23.
+  #
+  # The binary is cached at a VERSIONED path, so bumping the pin downloads the
+  # new one instead of silently reusing whatever an older run cached.
+  # MCP_PUBLISHER overrides the path entirely (operator's own binary, no
+  # download, no hash check -- but the version check below still runs).
+  MCP_PUBLISHER_VERSION=1.8.9
+  OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
+  ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+  case "${OS}_${ARCH}" in
+    darwin_amd64)  MP_SHA256=f131bc753c293eb754cd183c2201013e0ed7f7a8ac0bd67dd2c4912f029029fd ;;
+    darwin_arm64)  MP_SHA256=4175f7281c42ef2f6666d086974aa01f3eecd68a067cfb8329f0a7e620db6e3a ;;
+    linux_amd64)   MP_SHA256=4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8 ;;
+    linux_arm64)   MP_SHA256=f4eb2e2f0a3d0693247efc117902ebcc651e1d1da973c85ed165db80a93e4fbb ;;
+    windows_amd64) MP_SHA256=6164c564bb7374c5afc9cef7a66e9e2bf951419b748a18c9143ceada6da41acd ;;
+    windows_arm64) MP_SHA256=6912f498dcb8ef49b3bebb9cffdb39f0b649f5999b5250aa8c5630666e60cb2d ;;
+    *) MP_SHA256="" ;;
+  esac
+  MP="${MCP_PUBLISHER:-$HOME/.local/bin/mcp-publisher-v${MCP_PUBLISHER_VERSION}}"
   if ! [ -x "$MP" ]; then
-    info "mcp-publisher not found at $MP -- downloading"
+    [ -n "${MCP_PUBLISHER:-}" ] && fail "MCP_PUBLISHER=$MP is not an executable file"
+    [ -n "$MP_SHA256" ] || fail "No pinned mcp-publisher checksum for ${OS}/${ARCH} -- set MCP_PUBLISHER to a binary you trust"
+    info "mcp-publisher v${MCP_PUBLISHER_VERSION} not found at $MP -- downloading"
     mkdir -p "$(dirname "$MP")"
-    OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
-    case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
-    ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    TMP=$(mktemp -d)
-    curl -sL -o "$TMP/mp.tar.gz" \
-      "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_${OS}_${ARCH}.tar.gz" \
-      || fail "Failed to download mcp-publisher (${OS}/${ARCH})"
-    tar xzf "$TMP/mp.tar.gz" -C "$TMP" || fail "Failed to extract mcp-publisher tarball"
-    if [ -f "$TMP/mcp-publisher.exe" ]; then
-      mv "$TMP/mcp-publisher.exe" "$MP"
+    MP_TMP=$(mktemp -d)
+    # --fail: an HTTP error must fail here, not save the error page as a tarball.
+    curl -fsSL --retry 2 -o "$MP_TMP/mp.tar.gz" \
+      "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_${OS}_${ARCH}.tar.gz" \
+      || { rm -rf "$MP_TMP"; fail "Failed to download mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH})"; }
+    MP_GOT_SHA=$( (sha256sum "$MP_TMP/mp.tar.gz" 2>/dev/null || shasum -a 256 "$MP_TMP/mp.tar.gz") | awk '{print $1}')
+    if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then
+      rm -rf "$MP_TMP"
+      fail "mcp-publisher v${MCP_PUBLISHER_VERSION} tarball SHA-256 is ${MP_GOT_SHA:-unreadable}, expected ${MP_SHA256} -- refusing to install it"
+    fi
+    tar xzf "$MP_TMP/mp.tar.gz" -C "$MP_TMP" || { rm -rf "$MP_TMP"; fail "Failed to extract mcp-publisher tarball"; }
+    if [ -f "$MP_TMP/mcp-publisher.exe" ]; then
+      mv "$MP_TMP/mcp-publisher.exe" "$MP"
     else
-      mv "$TMP/mcp-publisher" "$MP"
+      mv "$MP_TMP/mcp-publisher" "$MP"
     fi
-    rm -rf "$TMP"
+    rm -rf "$MP_TMP"
     chmod +x "$MP" 2>/dev/null || true
-    # The release ships no checksum asset to verify against (probed 2026-10-09:
-    # tarballs plus .sbom.json/.sigstore.json only), so verify the extract the
-    # one way available: the binary must run and identify itself. Without this,
-    # an HTML error page saved as a tarball gets cached at $MP and every later
-    # release fails opaquely.
-    if ! "$MP" --version >/dev/null 2>&1; then
-      fail "Downloaded mcp-publisher does not execute (--version failed) -- remove $MP and retry"
-    fi
   fi
+  # Cached or fresh, the binary must run and report the pinned version: a
+  # stale or hand-replaced file at the versioned path fails here rather than
+  # publishing with a client the error matching below was not checked against.
+  MP_VERSION_OUT=$("$MP" --version 2>&1) || fail "mcp-publisher at $MP does not execute (--version failed) -- remove it and retry"
+  case "$MP_VERSION_OUT" in
+    *"mcp-publisher ${MCP_PUBLISHER_VERSION} "*) ;;
+    *)
+      if [ -n "${MCP_PUBLISHER:-}" ]; then
+        warn "MCP_PUBLISHER=$MP reports '${MP_VERSION_OUT}', not the pinned ${MCP_PUBLISHER_VERSION} -- using it as asked"
+      else
+        fail "mcp-publisher at $MP reports '${MP_VERSION_OUT}', not ${MCP_PUBLISHER_VERSION} -- remove it and retry"
+      fi
+      ;;
+  esac
 
   # This is the only auth path -- there is no OIDC branch here (the workflow
   # that used one went away with 14ef069). Log in with a GitHub PAT via
@@ -1044,6 +1129,12 @@ else
   # operator-exported PAT is static and must win on every retry below (the
   # same env-first rule this first capture applies), while only a gh-derived
   # token is worth re-reading once it may have gone stale.
+  # The token goes on the command line (-token) because that is the ONLY
+  # non-interactive input mcp-publisher has: `login github --help` (v1.8.9)
+  # lists just -token and -registry, it reads no token env var, and without
+  # -token it starts the interactive device flow. So the token is visible in
+  # the process list for the second the login runs; it is never echoed or
+  # logged here (the login's stdout goes to /dev/null).
   if [ -n "${MCP_REGISTRY_TOKEN:-}" ]; then MCP_REGISTRY_TOKEN_FROM_ENV=true; else MCP_REGISTRY_TOKEN_FROM_ENV=false; fi
   : "${MCP_REGISTRY_TOKEN:=$(gh auth token 2>/dev/null || true)}"
   if [ -z "${MCP_REGISTRY_TOKEN:-}" ]; then
@@ -1136,8 +1227,8 @@ else
     fi
     # The not-found shape counts only when the validator's own "version '<v>'"
     # names this version. A bare version match is not enough: the registry's
-    # publisher after v1.8.1 (registry main) prints "Publishing <name>@<v> to"
-    # before any error, and this script downloads the latest release, so a
+    # publisher after v1.8.1 prints "Publishing <name>@<v> to" before any
+    # error, and the pinned MCP_PUBLISHER_VERSION above is past that, so a
     # missing-package 404 would then buy all the waits.
     if ! { { grep -qE 'not found \(status: *[0-9]+\)' "$MCP_PUBLISH_LOG" && grep -qF "version '${VERSION}'" "$MCP_PUBLISH_LOG"; } \
         || grep -qE 'Likely transient, retry later|failed to fetch package metadata from NPM' "$MCP_PUBLISH_LOG" \
@@ -1199,14 +1290,15 @@ fi
 # =============================================================================
 step 8 "Verify"
 
-# Poll up to 120 times 5s apart (about 600s of sleeps, plus each read) rather
-# than read once after 3s: the @yawlabs/fetch-mcp 0.8.2 release (2026-09-29)
-# spent 295 s of its 300 s gate waiting for npm to serve its new version, and
-# the npm gate before the MCP Registry step only warns when it runs out.
+# A short poll, not the 600 s this used to allow: by here the npm propagation
+# gate has waited for the version and step 7's npx smoke test has installed
+# it, so npm is already known to serve it. The poll only rides out a CDN edge
+# blip on this read; 12 tries 5s apart (~55 s of sleeps), and a miss only
+# warns. (A repo without server.json skips step 7, but the gate still ran.)
 NPM_VERSION=""
-for i in $(seq 1 120); do
+for i in $(seq 1 12); do
   if npm_version_live; then NPM_VERSION="$VERSION"; break; fi
-  if [ "$i" -lt 120 ]; then sleep 5; fi
+  if [ "$i" -lt 12 ]; then sleep 5; fi
 done
 if [ "$NPM_VERSION" = "$VERSION" ]; then
   info "npm: ${PKG_NAME}@${NPM_VERSION}"
@@ -1250,5 +1342,12 @@ echo ""
 echo -e "${GREEN}  v${VERSION} released successfully!${NC}"
 echo ""
 echo -e "  npm: https://www.npmjs.com/package/${PKG_NAME}"
-echo -e "  git: https://github.com/YawLabs/tailscale-mcp/releases/tag/v${VERSION}"
+# From package.json's repository (string or {url}), normalized to
+# https://github.com/<owner>/<repo>, so a rename or fork does not print a
+# link to the old repo. Read here, at the end, like every other value the
+# summary reports.
+REPO_URL=$(node -p "const r=require('./package.json').repository; String((r && (r.url || r)) || '').replace(/^git\+/, '').replace(/^git@github\.com:/, 'https://github.com/').replace(/^github:/, 'https://github.com/').replace(/\.git$/, '')")
+if [ -n "$REPO_URL" ]; then
+  echo -e "  git: ${REPO_URL}/releases/tag/v${VERSION}"
+fi
 echo ""

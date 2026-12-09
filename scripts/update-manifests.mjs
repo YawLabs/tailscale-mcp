@@ -21,10 +21,11 @@
 // in CONTRIBUTING.md under "Standalone binaries (Scoop / Homebrew)".
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainModule } from "./lib/floor-version.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const repoRoot = resolve(dirname(__filename), "..");
@@ -306,14 +307,7 @@ export function main({ argv = process.argv, fetchHashes = ghReleaseHashes, root 
 }
 
 // Run the release side effects only when this file is executed directly, so a
-// test can import it without triggering `gh release download`. Compare REAL
-// paths: reached through a junction or symlink, argv[1] and import.meta.url
-// name the same file by different paths.
-function invokedDirectly() {
-  try {
-    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(__filename);
-  } catch {
-    return false;
-  }
-}
-if (invokedDirectly()) main();
+// test can import it without triggering `gh release download`. isMainModule
+// (scripts/lib/floor-version.mjs) compares real paths: through a junction or
+// symlink, argv[1] and import.meta.url name the same file by different paths.
+if (isMainModule(process.argv[1], import.meta.url)) main();

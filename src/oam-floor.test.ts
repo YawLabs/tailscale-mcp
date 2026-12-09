@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// The same one-level hop src/release-metadata.test.ts and src/lint-script.test.ts
+// The same one-level hop src/release-metadata.test.ts and src/launcher.test.ts
 // use: authored in src/, executed from dist/, so resolving off import.meta.url
 // reaches the repo root in both layouts regardless of cwd. The subject lives in
 // scripts/, which tsconfig does not include, so the test cannot live beside it.
