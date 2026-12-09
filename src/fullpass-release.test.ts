@@ -346,7 +346,10 @@ describe("release.sh full-pass fixes", () => {
     assert.ok(releaseSh.indexOf("resolve_registry_auth() {") < preflight, "called before it is defined");
     assert.ok(preflight < releaseSh.indexOf('step 1 "Lint"'), "resolved after step 1");
     assert.match(releaseSh, /if ! registry_token_accepted "\$MCP_REGISTRY_LOGIN_TOKEN"; then/);
-    assert.match(releaseSh, /^ {4}ghp_\*\) return 0 ;;$/m);
+    // The WHOLE value is matched, not just its prefix: a `ghp_*` glob passed a
+    // bare "ghp_" and a CRLF-saved token's trailing CR, both refused at step 7.
+    assert.match(releaseSh, /^ {2}\[\[ "\$1" =~ \^ghp_\[A-Za-z0-9\]\+\$ \]\]$/m);
+    assert.doesNotMatch(releaseSh, /ghp_\*\) return 0/);
     // Re-resolved at step 7 (house rule: re-read at each step boundary).
     const step7 = releaseSh.indexOf('step 7 "Publish to MCP Registry"');
     assert.ok(releaseSh.indexOf("\n  resolve_registry_auth\n", step7) > step7, "step 7 does not re-resolve");
@@ -355,10 +358,18 @@ describe("release.sh full-pass fixes", () => {
     assert.doesNotMatch(releaseSh, /MCP_REGISTRY_USE_CACHED_LOGIN/);
     assert.doesNotMatch(releaseSh, /MCP_REGISTRY_TOKEN:=/);
     assert.doesNotMatch(releaseSh, /^\s*MCP_REGISTRY_TOKEN=/m);
-    // Every login, first and on retry, uses the checked token.
-    const logins = [...releaseSh.matchAll(/"\$MP" login github[^\n]*/g)].map((m) => m[0]);
+    // Every login, first and on retry, uses the checked token -- handed over in
+    // MCP_GITHUB_TOKEN (mcp-publisher reads it when -token is empty), never on
+    // the command line, where it would show in the process list.
+    const logins = [...releaseSh.matchAll(/^[^\n]*"\$MP" login github[^\n]*/gm)].map((m) => m[0]);
     assert.equal(logins.length, 2);
-    for (const login of logins) assert.match(login, /login github -token "\$MCP_REGISTRY_LOGIN_TOKEN"/);
+    for (const login of logins) {
+      assert.match(
+        login,
+        /^\s*MCP_GITHUB_TOKEN="\$MCP_REGISTRY_LOGIN_TOKEN" mcp_bounded "\$MP" login github >\/dev\/null \\$/,
+      );
+      assert.doesNotMatch(login, /-token/);
+    }
   });
 
   it("a resume whose tag is already on origin at HEAD needs only origin/main to contain HEAD, and skips the push", () => {
