@@ -23,6 +23,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `tailscale_set_log_stream_config`, `tailscale_rotate_webhook_secret` and `tailscale_update_service` are now annotated `destructiveHint: true`: each overwrites state that cannot be recovered (the old stream destination, the old signing secret, omitted ports or tags). 27 tools now carry the hint, up from 24.
+- `tailscale_diff_acl_access` checks an explicit `principals` list in full; the default cap of 25 now applies only to the auto-discovered list, or when `maxPrincipals` is passed. The 60-second time budget still applies.
+- `tailscale_set_dns_configuration` and `tailscale_create_oauth_app` descriptions say their request field names are not yet verified against the live API and ask the caller to read the result back.
+- Posture-attribute `expiry` (single and batch) is validated as RFC 3339 before any request is sent.
+- When every device in a bulk authorize fails, the result carries the first non-zero HTTP status (or 400 when every id was rejected locally) instead of 0.
+- `create_key` / `update_key` descriptions spell out how the description is sanitized rather than rejected.
+- `package.json` no longer declares `main`: importing the package started a stdio server on the importer's stdin/stdout. The `tailscale-mcp` command is the entry point.
+
+### Fixed
+- `TAILSCALE_BINARY` is trimmed, so cmd.exe's `set TAILSCALE_BINARY=... &&` (which stores a trailing space) no longer fails with ENOENT; a whitespace-only value counts as unset.
+- The admin-equivalent startup note no longer tells API-key users to scope an OAuth client they are not using.
+- The unknown-`TAILSCALE_PROFILE` warning echoes the value as it was set.
+- Retry-budget errors no longer name the same status twice (DELETE after a retried 504, and a retried 429).
+- The Windows API-key 401 hint now points at a stale user/system-level key, and the OAuth 401 cause no longer blames scopes (a scope problem is a 403).
+
+### Internal
+- Live probes: the P8 federated key trusts a subject under YawLabs instead of an unregistered GitHub user; P10's update steps run; the journal sweep replays only the current run's undos; sink URLs are scrubbed from fixtures; a skipped cleanup after a write is journalled as residue; optional steps run only with `--with-optional`.
+- Release: `mcp-publisher` is pinned and SHA-256 verified; the npx smoke test shows its last error; pre-flight requires HEAD to contain `origin/main`; staging a standalone binary validates the target and the binary's version.
+- Tests no longer pick up ambient `TAILSCALE_*` variables, the remaining real-clock tests run on mocked timers, and the startup harness asserts the server actually came up.
+
 ## [0.25.1] -- 2026-11-29
 
 ### Changed
