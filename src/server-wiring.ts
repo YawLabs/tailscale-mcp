@@ -365,10 +365,10 @@ export type MCPToolResponse = {
 
 /**
  * Wraps a tool's `.handler` to convert its `{ok, data, error, rawBody}` return
- * shape into the MCP `{content, isError?}` shape. Behaviour is byte-identical
- * to the inline closure that lived in `index.ts` — same try/catch envelope,
- * same `Error: ...` formatting, same precedence (rawBody beats data), same
- * `{success: true}` default when neither is present.
+ * shape into the MCP `{content, isError?}` shape: a try/catch envelope,
+ * `Error: ...` formatting for failures, rawBody preferred over data, and a
+ * `{success: true}` default when neither is present. A return value that is
+ * not an envelope (no boolean `ok`) is rendered verbatim as JSON.
  */
 export function wrapToolHandler(tool: ToolLike): (input: Record<string, unknown>) => Promise<MCPToolResponse> {
   return async (input: Record<string, unknown>) => {

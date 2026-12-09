@@ -9,41 +9,19 @@ import { apiGet, apiPost, formatApiErrorData, getTailnet } from "./api.js";
 /**
  * What a 2xx body from POST /acl/validate means.
  *
- * `warnings` and `failure` both abort today -- upstream's gitops-pusher and the
- * official Go client both fail on a warning, and this CLI keeps that default.
- * They are told apart anyway so the distinction is decided by the parser, in
- * one place with tests on it, rather than by whoever later adds an opt-in
- * override.
+ * A warnings-only body (openapi.yaml's validateSCIMGroupsNotSynced example) is
+ * a failure like any other: upstream's gitops-pusher and the official Go
+ * client both fail on a warning, and this CLI keeps that default. If an
+ * opt-in override ever lands, the warnings-vs-failure distinction belongs here
+ * -- and must stay narrow: the spec types `data` items as a bare `object`, so
+ * an entry can report a real failure under a key this code has never seen.
  */
 interface ValidationResult {
-  kind: "valid" | "warnings" | "failure";
-  /** The API's own diagnostic. Absent only when `kind` is "valid". */
+  valid: boolean;
+  /** The API's own diagnostic. Absent only when `valid` is true. */
   message?: string;
   /** The rendered `data` array, when the body carried a non-empty one. */
   details?: string;
-}
-
-/**
- * True only for the shape openapi.yaml's validateSCIMGroupsNotSynced example
- * documents: every entry an object carrying nothing but `user` and a non-empty
- * `warnings` string array, under a message that starts with "warning".
- *
- * Deliberately narrow. The spec types the `data` items as a bare `object`, so
- * an entry could report a real failure under a key this code has never seen --
- * and such an entry has no `errors` field, so a "no errors anywhere" test would
- * wave it through. Anything that is not exactly the documented warnings shape
- * is a failure.
- */
-function isWarningsOnly(message: string, data: unknown): boolean {
-  if (!/^warning/i.test(message)) return false;
-  if (!Array.isArray(data) || data.length === 0) return false;
-  return data.every((entry) => {
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return false;
-    const obj = entry as Record<string, unknown>;
-    if (!Object.keys(obj).every((key) => key === "user" || key === "warnings")) return false;
-    if (obj.user !== undefined && typeof obj.user !== "string") return false;
-    return Array.isArray(obj.warnings) && obj.warnings.length > 0 && obj.warnings.every((w) => typeof w === "string");
-  });
 }
 
 /**
@@ -64,14 +42,14 @@ function isWarningsOnly(message: string, data: unknown): boolean {
  */
 function parseValidationError(rawBody: string | undefined): ValidationResult {
   const trimmed = rawBody?.trim();
-  if (!trimmed) return { kind: "valid" }; // empty body => valid
+  if (!trimmed) return { valid: true }; // empty body => valid
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
     // Not JSON. validate's contract is JSON, so an unparseable non-empty body is
     // unexpected -- surface it verbatim rather than silently deploying.
-    return { kind: "failure", message: trimmed };
+    return { valid: false, message: trimmed };
   }
   // The expected shape is a plain JSON object: `{}` means valid; a `message` /
   // `error` field means invalid. Anything else -- array, string, number, null --
@@ -80,7 +58,7 @@ function parseValidationError(rawBody: string | undefined): ValidationResult {
   // explicitly -- otherwise a JSON array would fall through as a fieldless
   // "object" and be mistaken for the `{}` success body.)
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { kind: "failure", message: trimmed };
+    return { valid: false, message: trimmed };
   }
   const obj = parsed as Record<string, unknown>;
   const message =
@@ -94,10 +72,10 @@ function parseValidationError(rawBody: string | undefined): ValidationResult {
   // matching the official Go client (policyfile.go returns nil when Message is
   // empty). No primary source shows the API emitting that shape; tightening it
   // is a behaviour change, held for the release that adds an override flag.
-  if (message === undefined) return { kind: "valid" };
+  if (message === undefined) return { valid: true };
   const details = formatApiErrorData(obj.data);
   return {
-    kind: isWarningsOnly(message, obj.data) ? "warnings" : "failure",
+    valid: false,
     message,
     ...(details ? { details } : {}),
   };
@@ -172,7 +150,7 @@ async function validatePolicy(policy: string): Promise<void> {
     throw new CliFailure();
   }
   const validation = parseValidationError(validateRes.rawBody);
-  if (validation.kind !== "valid") {
+  if (!validation.valid) {
     // One write, not two: CI log viewers interleave stderr lines from
     // concurrent steps, and the per-user detail is unreadable detached from
     // the message it explains.
@@ -193,8 +171,8 @@ export async function deployAcl(filePath: string): Promise<void> {
   // Validate first, then fetch the ETag. The order is load-bearing twice over:
   // an invalid policy never burns the GET, and the If-Match guard's concurrent-
   // edit window (measured from the fetch below to the deploy) stays as short as
-  // it can be. src/cli.test.ts's happy path pins urls[0] = /acl/validate,
-  // urls[1] = /acl (GET), urls[2] = /acl (POST), so the order cannot silently invert.
+  // it can be. src/cli.test.ts's happy path pins the exact sequence POST /acl/validate,
+  // GET /acl, POST /acl (method and full URL), so the order cannot silently invert.
   await validatePolicy(policy);
 
   // Fetch current ETag

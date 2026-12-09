@@ -27,6 +27,12 @@ describe("deployAcl", () => {
   let consoleLogs: string[];
 
   beforeEach(() => {
+    // Clear every ambient TAILSCALE_* var first: retry/budget/concurrency/debug
+    // knobs exported by the developer's shell change the error text these
+    // tests pin. afterEach restores the originals.
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("TAILSCALE_")) delete process.env[key];
+    }
     process.env.TAILSCALE_API_KEY = "tskey-api-test";
     process.env.TAILSCALE_TAILNET = "test.ts.net";
     // The failure contract under test: cli.ts throws CliFailure and leaves
@@ -100,7 +106,7 @@ describe("deployAcl", () => {
 
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      urls.push(url);
+      urls.push(`${init?.method ?? "GET"} ${url}`);
       const headers = init?.headers as Record<string, string> | undefined;
 
       // GET /acl — return ETag
@@ -125,12 +131,12 @@ describe("deployAcl", () => {
 
     await deployAcl(aclFile);
 
-    assert.equal(urls.length, 3);
     // Order is validate, then ETag GET, then deploy: deployAcl validates before
     // it fetches, so the cheap rejection happens before any GET is burned.
-    assert.ok(urls[0].includes("/acl/validate"));
-    assert.ok(urls[1].includes("/acl"));
-    assert.ok(urls[2].includes("/acl"));
+    // Method + full URL, exactly: a substring check on "/acl" also matches
+    // "/acl/validate", so it could not tell the GET from a second validate.
+    const base = "https://api.tailscale.com/api/v2/tailnet/test.ts.net";
+    assert.deepEqual(urls, [`POST ${base}/acl/validate`, `GET ${base}/acl`, `POST ${base}/acl`]);
     assert.equal(capturedIfMatch, '"acl-etag-123"');
     assert.equal(capturedContentType, "application/hujson");
     assert.ok(capturedBody?.includes('"acls"'));
@@ -146,7 +152,7 @@ describe("deployAcl", () => {
     assert.ok(consoleLogs.some((l) => l.includes("deployed successfully")));
   });
 
-  it("should exit 1 when file does not exist", async () => {
+  it("rejects with CliFailure when file does not exist", async () => {
     const { deployAcl } = await import("./cli.js");
 
     await assert.rejects(async () => deployAcl("/nonexistent/acl.json"), { name: "CliFailure" });
@@ -154,7 +160,7 @@ describe("deployAcl", () => {
     assert.ok(consoleErrors.some((e) => e.includes("Failed to read")));
   });
 
-  it("should exit 1 when GET ACL fails (no ETag)", async () => {
+  it("rejects with CliFailure when GET ACL fails (no ETag)", async () => {
     const { deployAcl } = await import("./cli.js");
 
     // Validation runs before the ETag fetch, so the policy must pass it for the
@@ -170,7 +176,7 @@ describe("deployAcl", () => {
     assert.ok(consoleErrors.some((e) => e.includes("Failed to get current ACL")));
   });
 
-  it("should exit 1 when GET ACL returns 200 but no ETag header", async () => {
+  it("rejects with CliFailure when GET ACL returns 200 but no ETag header", async () => {
     // Exercises the !getRes.etag half of deployAcl's ETag guard. Response is OK
     // but the ETag is missing — without it we can't safely deploy with If-Match.
     const { deployAcl } = await import("./cli.js");
@@ -185,7 +191,7 @@ describe("deployAcl", () => {
     );
   });
 
-  it("should exit 1 when ACL validation fails", async () => {
+  it("rejects with CliFailure when ACL validation fails", async () => {
     const { deployAcl } = await import("./cli.js");
     let getCount = 0;
 
@@ -210,7 +216,7 @@ describe("deployAcl", () => {
     assert.equal(getCount, 0, "validation failure must exit before the ETag GET, not after it");
   });
 
-  it("should exit 1 when validate returns 200 with diagnostics body", async () => {
+  it("rejects with CliFailure when validate returns 200 with diagnostics body", async () => {
     const { deployAcl } = await import("./cli.js");
     let postCount = 0;
 
@@ -247,7 +253,7 @@ describe("deployAcl", () => {
     assert.equal(postCount, 1);
   });
 
-  it("should exit 1 when validate returns 200 with a non-object JSON body", async () => {
+  it("rejects with CliFailure when validate returns 200 with a non-object JSON body", async () => {
     // parseValidationError treats a JSON value that parses to a non-object
     // (array/string/number) as an unexpected diagnostic and returns the raw
     // text => deployAcl must fail closed and NOT proceed to deploy.
@@ -280,7 +286,7 @@ describe("deployAcl", () => {
     assert.equal(postCount, 1);
   });
 
-  it("should exit 1 when validate returns 200 with an unparseable (non-JSON) body", async () => {
+  it("rejects with CliFailure when validate returns 200 with an unparseable (non-JSON) body", async () => {
     // parseValidationError's JSON.parse throws on non-JSON text; the catch
     // returns the raw text => deployAcl must fail closed and NOT deploy.
     const { deployAcl } = await import("./cli.js");
@@ -312,7 +318,7 @@ describe("deployAcl", () => {
     assert.equal(postCount, 1);
   });
 
-  it("should exit 1 when validate returns 200 with an `error` field instead of `message`", async () => {
+  it("rejects with CliFailure when validate returns 200 with an `error` field instead of `message`", async () => {
     // parseValidationError honors `error` as well as `message`. That field is
     // declared contract in cli.ts's own doc comment and mirrored by the MCP
     // update_acl handler, but nothing pinned it, so the arm could have been
@@ -395,7 +401,7 @@ describe("deployAcl", () => {
     assert.equal(postCount, 1);
   });
 
-  it("should print the warning text and still exit 1 on 'warning(s) found'", async () => {
+  it("should print the warning text and still reject with CliFailure on 'warning(s) found'", async () => {
     // openapi.yaml's validateSCIMGroupsNotSynced example. The warnings policy
     // is unchanged -- a warning still fails the deploy, as it does in upstream's
     // gitops-pusher and the official Go client -- but the operator can now read
@@ -438,9 +444,9 @@ describe("deployAcl", () => {
   it("should surface an entry that reports a failure under an unrecognised key", async () => {
     // The spec types the validate `data` items as a bare `object`, so an entry
     // can carry keys the structured renderer does not know. It must reach the
-    // operator as JSON rather than being summarised away -- this is also the
-    // shape that must never be mistaken for a warnings-only result when
-    // --allow-warnings lands.
+    // operator as JSON rather than being summarised away. (It also carries a
+    // "warning(s) found" message; today every non-empty message fails, but this
+    // is the shape any future warnings-only override must not wave through.)
     const { deployAcl } = await import("./cli.js");
 
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -548,7 +554,7 @@ describe("deployAcl", () => {
     assert.ok(consoleLogs.some((l) => l.includes("deployed successfully")));
   });
 
-  it("should exit 1 when ACL deploy fails (ETag mismatch)", async () => {
+  it("rejects with CliFailure when ACL deploy fails (ETag mismatch)", async () => {
     const { deployAcl } = await import("./cli.js");
 
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -715,6 +721,9 @@ describe("deployAcl", () => {
     await deployAcl(aclFile);
 
     assert.equal(bodies.length, 2);
+    // The deployed bytes are the validated bytes: stripping on one request only
+    // would validate one policy and store another.
+    assert.equal(bodies[1], bodies[0]);
     for (const body of bodies) {
       assert.ok(!body.startsWith("\uFEFF"), `the BOM reached the wire: ${JSON.stringify(body.slice(0, 8))}`);
       assert.ok(
@@ -741,6 +750,12 @@ describe("validateAcl", () => {
   let consoleLogs: string[];
 
   beforeEach(() => {
+    // Clear every ambient TAILSCALE_* var first: retry/budget/concurrency/debug
+    // knobs exported by the developer's shell change the error text these
+    // tests pin. afterEach restores the originals.
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("TAILSCALE_")) delete process.env[key];
+    }
     process.env.TAILSCALE_API_KEY = "tskey-api-test";
     process.env.TAILSCALE_TAILNET = "test.ts.net";
     // Same failure contract as the deployAcl describe above: a CliFailure
@@ -814,7 +829,7 @@ describe("validateAcl", () => {
     assert.ok(consoleLogs.some((l) => l.includes("ACL policy is valid")));
   });
 
-  it("should exit 1 with the diagnostic when the policy is invalid", async () => {
+  it("rejects with CliFailure with the diagnostic when the policy is invalid", async () => {
     const { validateAcl } = await import("./cli.js");
 
     globalThis.fetch = async () => mockFetchResponse(200, '{"message":"acl rule 0: dst tag :foo is not defined"}');
@@ -829,7 +844,7 @@ describe("validateAcl", () => {
     );
   });
 
-  it("should exit 1 and name the failing test from the `data` array", async () => {
+  it("rejects with CliFailure and names the failing test from the `data` array", async () => {
     // The validate-acl half of the deploy-acl case above: this is the command
     // CI runs on a pull request, so the per-user detail is what a reviewer sees.
     const { validateAcl } = await import("./cli.js");
@@ -851,7 +866,7 @@ describe("validateAcl", () => {
     );
   });
 
-  it("should exit 1 when the validate request itself fails", async () => {
+  it("rejects with CliFailure when the validate request itself fails", async () => {
     const { validateAcl } = await import("./cli.js");
 
     globalThis.fetch = async () => mockFetchResponse(400, { message: "invalid ACL: missing groups" });
@@ -861,7 +876,7 @@ describe("validateAcl", () => {
     assert.ok(consoleErrors.some((e) => e.includes("ACL validation failed")));
   });
 
-  it("should exit 1 when file does not exist", async () => {
+  it("rejects with CliFailure when file does not exist", async () => {
     const { validateAcl } = await import("./cli.js");
 
     await assert.rejects(async () => validateAcl("/nonexistent/acl.json"), { name: "CliFailure" });
@@ -993,56 +1008,73 @@ describe("CLI subcommands", () => {
     }
   }
 
+  // spawnSync + a status assertion rather than execFileSync inside try/catch:
+  // with the try/catch shape, an unexpected exit 0 reaches `assert.fail` inside
+  // the try, its own catch swallows it, and the failure surfaces as a confusing
+  // "undefined !== 1" instead of the real outcome.
   it("should exit 1 with usage message when deploy-acl has no file arg", () => {
-    try {
-      execFileSync(process.execPath, [serverEntry, "deploy-acl"], {
-        encoding: "utf-8",
-        timeout: 30_000,
-        env: spawnEnv,
-      });
-      assert.fail("Should have exited with code 1");
-    } catch (err: unknown) {
-      const e = err as { status: number; stderr: string };
-      assert.equal(e.status, 1);
-      // Name the subcommand, matching the validate-acl twin below. Both arms
-      // interpolate one shared usage template today, so the twin already catches
-      // a hardcoded name -- this closes the asymmetry before that single `if`
-      // splits into per-subcommand arms and leaves deploy-acl uncovered.
-      assert.ok(e.stderr.includes("Usage:") && e.stderr.includes("deploy-acl"));
-    }
+    const res = spawnSync(process.execPath, [serverEntry, "deploy-acl"], {
+      encoding: "utf-8",
+      timeout: 30_000,
+      env: spawnEnv,
+      input: "",
+    });
+    assert.equal(res.status, 1, `expected exit 1, got status=${res.status} signal=${res.signal}`);
+    // Name the subcommand, matching the validate-acl twin below. Both arms
+    // interpolate one shared usage template today, so the twin already catches
+    // a hardcoded name -- this closes the asymmetry before that single `if`
+    // splits into per-subcommand arms and leaves deploy-acl uncovered.
+    assert.ok(res.stderr.includes("Usage:") && res.stderr.includes("deploy-acl"), res.stderr);
   });
 
   it("should exit 1 with usage message when validate-acl has no file arg", () => {
-    try {
-      execFileSync(process.execPath, [serverEntry, "validate-acl"], {
-        encoding: "utf-8",
-        timeout: 30_000,
-        env: spawnEnv,
-      });
-      assert.fail("Should have exited with code 1");
-    } catch (err: unknown) {
-      const e = err as { status: number; stderr: string };
-      assert.equal(e.status, 1);
-      assert.ok(e.stderr.includes("Usage:") && e.stderr.includes("validate-acl"));
-    }
+    const res = spawnSync(process.execPath, [serverEntry, "validate-acl"], {
+      encoding: "utf-8",
+      timeout: 30_000,
+      env: spawnEnv,
+      input: "",
+    });
+    assert.equal(res.status, 1, `expected exit 1, got status=${res.status} signal=${res.signal}`);
+    assert.ok(res.stderr.includes("Usage:") && res.stderr.includes("validate-acl"), res.stderr);
   });
 
   it("should exit 1 when deploy-acl file does not exist", () => {
+    const res = spawnSync(process.execPath, [serverEntry, "deploy-acl", "/nonexistent/file.json"], {
+      encoding: "utf-8",
+      timeout: 30_000,
+      // The key is belt-and-braces: deployAcl reads the policy file before it
+      // resolves credentials, so the read failure fires either way. Keeping it
+      // makes the assertion unambiguous -- the exit is the missing FILE, not a
+      // missing key.
+      env: { ...spawnEnv, TAILSCALE_API_KEY: "tskey-api-test" },
+      input: "",
+    });
+    assert.equal(res.status, 1, `expected exit 1, got status=${res.status} signal=${res.signal}`);
+    assert.ok(res.stderr.includes("Failed to read"), res.stderr);
+  });
+
+  // readPolicyFile's ERR_ACCESS_DENIED arm: under the permission model a
+  // denied read must name the sandbox, since its switch is invisible from
+  // inside. Grants read on the repo only (the entry, plus node_modules for an
+  // unbundled build), so a policy file in the OS temp dir is refused. Skipped
+  // on a runtime without the stable `--permission` flag.
+  it("names the permission sandbox when the policy file read is denied", {
+    skip: !process.allowedNodeEnvironmentFlags.has("--permission") && "runtime lacks --permission",
+  }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "tailscale-mcp-test-"));
+    const file = join(dir, "acl.json");
+    writeFileSync(file, '{ "acls": [] }');
     try {
-      execFileSync(process.execPath, [serverEntry, "deploy-acl", "/nonexistent/file.json"], {
-        encoding: "utf-8",
-        timeout: 30_000,
-        // The key is belt-and-braces: deployAcl reads the policy file before it
-        // resolves credentials, so the read failure fires either way. Keeping it
-        // makes the assertion unambiguous -- the exit is the missing FILE, not a
-        // missing key.
-        env: { ...spawnEnv, TAILSCALE_API_KEY: "tskey-api-test" },
-      });
-      assert.fail("Should have exited with code 1");
-    } catch (err: unknown) {
-      const e = err as { status: number; stderr: string };
-      assert.equal(e.status, 1);
-      assert.ok(e.stderr.includes("Failed to read"));
+      const res = spawnSync(
+        process.execPath,
+        ["--permission", `--allow-fs-read=${repoRoot}`, serverEntry, "validate-acl", file],
+        { encoding: "utf-8", timeout: 30_000, env: spawnEnv, input: "" },
+      );
+      assert.equal(res.status, 1, `expected exit 1, got status=${res.status} signal=${res.signal}`);
+      assert.match(res.stderr, /Failed to read .*acl\.json/);
+      assert.match(res.stderr, /denied by the tailscale-mcp permission sandbox/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -1062,9 +1094,8 @@ describe("CLI subcommands", () => {
     // printed the "ready (" banner. Auth resolves before the first fetch, so
     // there is no network I/O.
     //
-    // spawnSync rather than the execFileSync/try-catch shape above: this needs
-    // stderr on BOTH outcomes, and a regressed guard changes how the child
-    // exits, not just its code.
+    // stderr is needed on BOTH outcomes, and a regressed guard changes how the
+    // child exits, not just its code -- hence the status+signal message.
     const dir = mkdtempSync(join(tmpdir(), "tailscale-mcp-test-"));
     const file = join(dir, "acl.json");
     writeFileSync(file, '{ "acls": [] }');
@@ -1089,58 +1120,22 @@ describe("CLI subcommands", () => {
     }
   });
 
-  it("should warn on stderr for an unrecognized argument and still start the server", async () => {
+  it("should warn on stderr for an unrecognized argument, still start the server, and die on kill", async () => {
     // Two-sided contract of the unknown-arg branch: (1) the warning names the
     // bad argument so a typo'd subcommand doesn't look like a hang, and (2)
     // the process does NOT exit -- MCP clients may pass extra flags, so the
     // server must still come up (the "ready (" banner is the startup signal).
-    // Spawn async, watch stderr for both markers, then kill the child.
-    // `resolvePromise`, not `resolve` -- this file now imports `resolve` from
+    // One spawn: watch stderr for both markers, kill the child, then wait for
+    // its 'exit' event and pin the signal -- so the child killed is a real,
+    // still-running server and kill() actually reaps it (no zombie left behind
+    // while every other assertion stays green).
+    // `resolvePromise`, not `resolve` -- this file imports `resolve` from
     // node:path for the entry resolution above, and the executor parameter would
     // shadow it. Same rename, same reason, as index.test.ts's captureStartup.
     //
-    // (3) is asserted after the await rather than in the settle condition: a
+    // (3) is asserted after the await rather than in the kill condition: a
     // missing discovery hint must fail with a readable diff, not by never
     // satisfying the watcher and timing out at 30s with no explanation.
-    let stderr = "";
-    await new Promise<void>((resolvePromise, reject) => {
-      const child = execFile(process.execPath, [serverEntry, "deployacl"], { timeout: 30_000, env: spawnEnv });
-      let settled = false;
-      const settle = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        child.kill();
-        if (err) reject(err);
-        else resolvePromise();
-      };
-      child.stderr?.setEncoding("utf8");
-      child.stderr?.on("data", (chunk: string) => {
-        stderr += chunk;
-        if (stderr.includes('unrecognized argument "deployacl"') && stderr.includes("ready (")) {
-          settle();
-        }
-      });
-      child.on("error", (err) => settle(err));
-      child.on("exit", () => {
-        settle(new Error(`server exited before the warning + ready banner appeared; stderr so far: ${stderr}`));
-      });
-    });
-
-    // (3) the warning is the only thing a typo'd invocation ever sees, so it
-    // has to name the way out. Without a help spelling in this list the user is
-    // told what they typed is wrong and nothing about what to type instead.
-    assert.match(stderr, /known subcommands: [^\n]*\bhelp\b/u);
-    assert.match(stderr, /--help/u);
-  });
-
-  it("the spawned unknown-argument server actually terminates when killed", async () => {
-    // Independent check on the claim the test above relies on: the child it
-    // kills is a real, still-running server process, and kill() reaps it. The
-    // test above only settles a promise -- nothing there observes the child's
-    // fate, so a kill that silently failed (or a child that was already gone
-    // for the wrong reason) would leave a zombie while every assertion above
-    // stays green. Spawn the same invocation, wait for the startup banner,
-    // kill, then wait for the 'exit' event itself and pin the signal.
     let stderr = "";
     const [exitCode, killSignal] = await new Promise<[number | null, NodeJS.Signals | null]>(
       (resolvePromise, reject) => {
@@ -1157,13 +1152,19 @@ describe("CLI subcommands", () => {
         child.on("error", (err) => reject(err));
         child.on("exit", (code, signal) => {
           if (!killed) {
-            reject(new Error(`server exited on its own before kill; stderr so far: ${stderr}`));
+            reject(new Error(`server exited before the warning + ready banner appeared; stderr so far: ${stderr}`));
             return;
           }
           resolvePromise([code, signal]);
         });
       },
     );
+
+    // (3) the warning is the only thing a typo'd invocation ever sees, so it
+    // has to name the way out. Without a help spelling in this list the user is
+    // told what they typed is wrong and nothing about what to type instead.
+    assert.match(stderr, /known subcommands: [^\n]*\bhelp\b/u);
+    assert.match(stderr, /--help/u);
     // Exact pin (probed on this platform: child.kill() -> code=null,
     // signal=SIGTERM, and no server code installs a signal handler). A no-op
     // kill never emits 'exit' and the 30s test timeout fails instead; a child
