@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Posture-attribute `expiry` (single and batch) is validated as RFC 3339 before any request is sent.
 - When every device in a bulk authorize fails, the result carries the first non-zero HTTP status (or 400 when every id was rejected locally) instead of 0.
 - `create_key` / `update_key` descriptions spell out how the description is sanitized rather than rejected.
+- The oam floor is now 0.23.1, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node). Verified on oam 0.23.1: full MCP handshake through the launcher with and without `TAILSCALE_MCP_SANDBOX=1`, straight from the TypeScript source, the real-oam sandbox integration suite, and `oam check`.
 - `package.json` no longer declares `main`: importing the package started a stdio server on the importer's stdin/stdout. The `tailscale-mcp` command is the entry point.
 
 ### Fixed
