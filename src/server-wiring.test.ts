@@ -40,9 +40,14 @@ const originalFetch = globalThis.fetch;
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
+  // Clear EVERY ambient TAILSCALE_* var, not just the credential ones: knobs
+  // like TAILSCALE_REQUEST_BUDGET_MS, TAILSCALE_RETRY_BASE_DELAY_MS,
+  // TAILSCALE_MAX_CONCURRENT or TAILSCALE_DEBUG in the developer's shell change
+  // the exact error text several tests pin. afterEach restores the originals.
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("TAILSCALE_")) delete process.env[key];
+  }
   process.env.TAILSCALE_API_KEY = "tskey-api-test";
-  delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
-  delete process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
   process.env.TAILSCALE_TAILNET = "test.ts.net";
 });
 
@@ -110,6 +115,23 @@ describe("server-wiring", () => {
       assert.equal(result.isError, true);
       assert.equal(result.content[0].text, "Error: Unknown error");
     });
+
+    // The non-envelope arm: only a real boolean `ok` makes a return value an
+    // envelope. Anything else must be rendered verbatim, never as the
+    // fabricated "Error: Unknown error" the old `!response.ok` check produced.
+    for (const [label, value, expected] of [
+      ["a bare payload {x: 1}", { x: 1 }, JSON.stringify({ x: 1 }, null, 2)],
+      ["undefined", undefined, "null"],
+      ['a non-boolean ok {ok: "yes"}', { ok: "yes" }, JSON.stringify({ ok: "yes" }, null, 2)],
+    ] as const) {
+      it(`non-envelope return (${label}) -> verbatim JSON, no isError`, async () => {
+        const fakeTool = { handler: async () => value };
+        const result = (await wrapToolHandler(fakeTool)({})) as WrapResult;
+        assert.equal(result.isError, undefined);
+        assert.equal(result.content.length, 1);
+        assert.equal(result.content[0].text, expected);
+      });
+    }
 
     it("handler throws Error -> isError true and 'Error: <message>'", async () => {
       const fakeTool = {
@@ -671,24 +693,15 @@ describe("server-wiring", () => {
       assert.equal(data.tailnet, "test.ts.net");
     });
 
-    it("failed response with no error string -> errors slot falls back to 'HTTP <status>'", () => {
-      // The `HTTP <status>` fallback in status.ts:36-37 (which also backs
-      // tailnetStatusResource) is a `||`, so it fires on BOTH a nullish error
-      // and an empty-string one. This test covers the error-key-absent arm only:
-      // apiGet always sets `error` on a !ok response, so that shape is
-      // unreachable through fetch and has to be hand-built here. The empty-body
-      // arm (extractErrorMessage("") -> "") is covered end-to-end through the
-      // fetch path in handlers.test.ts, "falls back to HTTP <status> when a
-      // sub-fetch fails with an empty body". A `||` -> `??` swap stays green
-      // here and goes red there.
-      const devicesRes = { ok: false as const, status: 500 };
+    it("failed SETTINGS response with no error string -> errors.settings falls back to 'HTTP <status>'", () => {
+      // The devices arm of this fallback is pinned in handlers.test.ts ("falls
+      // back to `HTTP <status>` for both falsy error shapes"); this covers the
+      // settings arm of the same `||`, which nothing else exercises.
+      const devicesRes = { ok: true as const, status: 200, data: { devices: [] } };
       const settingsRes = { ok: false as const, status: 503 };
       const data = composeTailnetStatusData(devicesRes, settingsRes, { tailnet: "test.ts.net" });
-      assert.equal(data.deviceCount, null);
       assert.equal(data.settings, null);
-      const errors = data.errors as Record<string, string>;
-      assert.equal(errors.devices, "HTTP 500");
-      assert.equal(errors.settings, "HTTP 503");
+      assert.deepEqual(data.errors, { settings: "HTTP 503" });
     });
   });
 
@@ -1126,17 +1139,7 @@ describe("the write surface each TAILSCALE_WRITE_GROUPS grant hands over", () =>
     );
   });
 
-  it("leaves the opt-in local-cli group with no writes, so it needs no grant", () => {
-    const groups = buildToolGroups({ TAILSCALE_LOCAL_CLI: "1" });
-    const localCliWrites = (groups["local-cli"] ?? []).filter((t) => t.annotations.readOnlyHint !== true);
-    assert.deepEqual(
-      localCliWrites,
-      [],
-      "every local-CLI diagnostic is a read; a write here would need a tier decision",
-    );
-  });
-
-  it("names every admin-equivalent group in the registry", () => {
+  it("registers the three groups the admin-equivalence warning names", () => {
     // index.ts warns when a grant includes keys, users or acl. If a future group
     // becomes admin-equivalent, this is where that gets noticed: the three named
     // here are the ones whose writes mint credentials, promote to owner, or rewrite

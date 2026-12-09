@@ -212,6 +212,28 @@ function loadFromSource<T>(patterns: RegExp | RegExp[], name: string): T {
   return factory();
 }
 
+const OAM_MIN_DECL = /const OAM_MIN = \[[^\]]*\];/;
+/**
+ * The launcher's oam floor, read from the source. "launcher oam version floor"
+ * pins its VALUE once, deliberately; every other case derives from this, so a
+ * floor bump is that one-line diff plus the launcher's own constant.
+ */
+const OAM_MIN = loadFromSource<number[]>(OAM_MIN_DECL, "OAM_MIN");
+const FLOOR = OAM_MIN.join(".");
+/** FLOOR escaped for a RegExp source. */
+const FLOOR_RE = FLOOR.replace(/\./g, "\\.");
+/** The release immediately below the floor (previous patch, else the previous minor's late patch). */
+const BELOW_FLOOR: number[] =
+  OAM_MIN[2] > 0
+    ? [OAM_MIN[0], OAM_MIN[1], OAM_MIN[2] - 1]
+    : OAM_MIN[1] > 0
+      ? [OAM_MIN[0], OAM_MIN[1] - 1, 99]
+      : [OAM_MIN[0] - 1, 99, 99];
+const BELOW = BELOW_FLOOR.join(".");
+/** The next minor above the floor. */
+const ABOVE_FLOOR = [OAM_MIN[0], OAM_MIN[1] + 1, 0];
+const ABOVE = ABOVE_FLOOR.join(".");
+
 describe("launcher oam version floor", () => {
   // `atLeast(version, OAM_MIN)` is the gate every discovered oam passes through
   // before pickNewest may choose it, and the same gate decides whether an oam
@@ -221,7 +243,6 @@ describe("launcher oam version floor", () => {
     /function atLeast\(v, min\) \{[\s\S]*?\n\}/,
     "atLeast",
   );
-  const OAM_MIN = loadFromSource<number[]>(/const OAM_MIN = \[[^\]]*\];/, "OAM_MIN");
 
   it("is 0.22.0, the latest oam release", () => {
     // Only the latest oam is used and verified -- the floor README.md and the
@@ -247,27 +268,18 @@ describe("launcher oam version floor", () => {
     assert.equal(atLeast(null, OAM_MIN), false);
   });
 
-  it("accepts the floor itself and rejects the patch below it", () => {
-    // Inclusive boundary: 0.22.0 IS the supported release, so an off-by-one that
-    // demanded 0.22.1 would pass over every oam a user can actually install.
-    assert.equal(atLeast([0, 22, 0], OAM_MIN), true);
-    assert.equal(atLeast([0, 21, 1], OAM_MIN), false);
-    assert.equal(atLeast([0, 21, 0], OAM_MIN), false);
-    assert.equal(atLeast([0, 20, 2], OAM_MIN), false);
-    assert.equal(atLeast([0, 20, 1], OAM_MIN), false);
-    assert.equal(atLeast([0, 20, 0], OAM_MIN), false);
-    assert.equal(atLeast([0, 19, 5], OAM_MIN), false);
-    assert.equal(atLeast([0, 19, 4], OAM_MIN), false);
-    assert.equal(atLeast([0, 19, 1], OAM_MIN), false);
-    assert.equal(atLeast([0, 19, 0], OAM_MIN), false);
-    assert.equal(atLeast([0, 18, 9], OAM_MIN), false);
-    assert.equal(atLeast([0, 18, 0], OAM_MIN), false);
-    assert.equal(atLeast([0, 17, 0], OAM_MIN), false);
+  it("accepts the floor itself and rejects the release below it", () => {
+    // Inclusive boundary: the floor IS the supported release, so an off-by-one
+    // that demanded the next patch would pass over every oam a user can actually
+    // install. 0.9.0 is the shell-splitting boundary described above.
+    assert.equal(atLeast([...OAM_MIN], OAM_MIN), true);
+    assert.equal(atLeast([OAM_MIN[0], OAM_MIN[1], OAM_MIN[2] + 1], OAM_MIN), true);
+    assert.equal(atLeast(BELOW_FLOOR, OAM_MIN), false);
     assert.equal(atLeast([0, 9, 0], OAM_MIN), false);
   });
 
   it("compares components numerically, not lexicographically", () => {
-    // 0.100.0 is newer than 0.22.0 but sorts BEFORE it as a string, so a compare
+    // 0.100.0 is newer than the floor but sorts BEFORE it as a string, so a compare
     // rewritten over `v.join(".")` -- or over the raw --version text, skipping
     // the parse entirely -- would pass over every such oam.
     assert.equal(atLeast([0, 100, 0], OAM_MIN), true);
@@ -275,7 +287,6 @@ describe("launcher oam version floor", () => {
   });
 });
 
-const OAM_MIN_DECL = /const OAM_MIN = \[[^\]]*\];/;
 const PARSE_VERSION_DECL = /function parseVersion\(text\) \{[\s\S]*?\n\}/;
 const ATLEAST_DECL = /function atLeast\(v, min\) \{[\s\S]*?\n\}/;
 
@@ -304,11 +315,11 @@ describe("launcher runtimePlan()", () => {
     // to take the shortcut as well as auto -- it demands oam, and the host
     // already is one.
     //
-    // 0.22.0 pins the floor as inclusive (it IS the supported release), and
-    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.22.0 as a string, so a
-    // compare over the raw text would spawn a nested oam on such a host.
+    // FLOOR pins the floor as inclusive (it IS the supported release), and
+    // 0.100.0 pins a numeric compare: it sorts BEFORE the floor as a string, so
+    // a compare over the raw text would spawn a nested oam on such a host.
     for (const mode of OAM_CAPABLE_MODES) {
-      for (const hostOam of ["0.22.0", "0.23.0", "0.100.0", "1.0.0", "0.23.0-dev"]) {
+      for (const hostOam of [FLOOR, ABOVE, "0.100.0", "1.0.0", `${ABOVE}-dev`]) {
         assert.equal(runtimePlan({ mode, hostOam, sandbox: false }), "in-process", `mode=${mode} hostOam=${hostOam}`);
       }
     }
@@ -320,7 +331,7 @@ describe("launcher runtimePlan()", () => {
     // for -- and a denied env var reads as absent rather than as an error, so
     // nothing downstream would reveal the downgrade either.
     for (const mode of OAM_CAPABLE_MODES) {
-      for (const hostOam of ["0.22.0", "0.17.0", "1.0.0", "0.8.2", undefined]) {
+      for (const hostOam of [FLOOR, BELOW, "1.0.0", "0.8.2", undefined]) {
         assert.equal(runtimePlan({ mode, hostOam, sandbox: true }), "discover", `mode=${mode} hostOam=${hostOam}`);
       }
     }
@@ -333,27 +344,7 @@ describe("launcher runtimePlan()", () => {
     // verified on. Where the handoff lands is chooseOam's and fallBack's job;
     // this only pins that the shortcut is not taken.
     for (const mode of OAM_CAPABLE_MODES) {
-      for (const hostOam of [
-        "0.21.1",
-        "0.21.1-dev",
-        "0.21.0",
-        "0.21.0-dev",
-        "0.20.2",
-        "0.20.1",
-        "0.20.1-dev",
-        "0.20.0",
-        "0.19.5",
-        "0.19.4",
-        "0.19.4-dev",
-        "0.19.1",
-        "0.19.0",
-        "0.18.0",
-        "0.17.0",
-        "0.15.2",
-        "0.9.0",
-        "0.8.2",
-        "0.0.1",
-      ]) {
+      for (const hostOam of [BELOW, `${BELOW}-dev`, "0.9.0", "0.8.2", "0.0.1"]) {
         assert.equal(runtimePlan({ mode, hostOam, sandbox: false }), "discover", `mode=${mode} hostOam=${hostOam}`);
       }
     }
@@ -375,7 +366,7 @@ describe("launcher runtimePlan()", () => {
     // oam host serving on itself; that is still oam, which is not what was asked.
     for (const sandbox of [false, true]) {
       assert.equal(runtimePlan({ mode: "node", hostOam: undefined, sandbox }), "in-process", `sandbox=${sandbox}`);
-      for (const hostOam of ["0.8.2", "0.22.0", "1.0.0", "dev"]) {
+      for (const hostOam of ["0.8.2", FLOOR, "1.0.0", "dev"]) {
         assert.equal(
           runtimePlan({ mode: "node", hostOam, sandbox }),
           "handoff-node",
@@ -398,34 +389,13 @@ describe("launcher fallbackInProcess()", () => {
   it("serves in THIS process on Node, and on an oam host at the floor", () => {
     // The at-floor host only reaches a fallback through TAILSCALE_MCP_SANDBOX=1,
     // and serving there without --permission is the documented behaviour.
-    for (const hostOam of [undefined, "0.22.0", "1.0.0"]) {
+    for (const hostOam of [undefined, FLOOR, "1.0.0"]) {
       assert.equal(fallbackInProcess(hostOam), true, `hostOam=${hostOam}`);
     }
   });
 
   it("never serves on an oam host below the floor, or one with an unreadable version", () => {
-    for (const hostOam of [
-      "0.21.1",
-      "0.21.1-dev",
-      "0.21.0",
-      "0.21.0-dev",
-      "0.20.2",
-      "0.20.1",
-      "0.20.1-dev",
-      "0.20.0",
-      "0.19.5",
-      "0.19.4",
-      "0.19.4-dev",
-      "0.19.1",
-      "0.19.0",
-      "0.18.0",
-      "0.17.0",
-      "0.15.2",
-      "0.9.0",
-      "0.8.2",
-      "",
-      "dev",
-    ]) {
+    for (const hostOam of [BELOW, `${BELOW}-dev`, "0.9.0", "0.8.2", "", "dev"]) {
       assert.equal(fallbackInProcess(hostOam), false, `hostOam=${hostOam}`);
     }
   });
@@ -444,18 +414,24 @@ describe("launcher pickNewest()", () => {
     // The bug: discovery stopped at the first binary that existed, so an older
     // copy in an earlier location (the installed dir is searched before PATH)
     // hid a newer one later.
-    const chosen = pickNewest([at("installed", [0, 22, 0]), at("path-a", [0, 23, 0]), at("path-b", [0, 22, 5])]);
+    const chosen = pickNewest([
+      at("installed", [...OAM_MIN]),
+      at("path-a", ABOVE_FLOOR),
+      at("path-b", [OAM_MIN[0], OAM_MIN[1], OAM_MIN[2] + 5]),
+    ]);
     assert.equal(chosen?.path, "path-a");
   });
 
   it("compares numerically and keeps search order on a tie", () => {
-    assert.equal(pickNewest([at("a", [0, 19, 0]), at("b", [0, 100, 0])])?.path, "b");
-    assert.equal(pickNewest([at("first", [0, 22, 0]), at("second", [0, 22, 0])])?.path, "first");
+    // Both usable, so only the compare decides: 0.100.0 sorts before the floor
+    // as a string.
+    assert.equal(pickNewest([at("a", [...OAM_MIN]), at("b", [0, 100, 0])])?.path, "b");
+    assert.equal(pickNewest([at("first", [...OAM_MIN]), at("second", [...OAM_MIN])])?.path, "first");
   });
 
   it("skips binaries below the floor or with no readable version", () => {
-    assert.equal(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 22, 0])])?.path, "good");
-    assert.equal(pickNewest([at("old", [0, 21, 1]), at("older", [0, 21, 0]), at("broken", null)]), null);
+    assert.equal(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [...OAM_MIN])])?.path, "good");
+    assert.equal(pickNewest([at("old", BELOW_FLOOR), at("older", [0, 9, 0]), at("broken", null)]), null);
     assert.equal(pickNewest([]), null);
   });
 });
@@ -483,7 +459,7 @@ describe("launcher remedyFor()", () => {
 
   it("sends an outdated oam to `oam self-update`, not to the website", () => {
     const text = remedyFor({ ...base, passedOver: [[0, 17, 0]] });
-    assert.match(text, /Run `oam self-update` to get oam 0\.22\.0 or newer\./);
+    assert.match(text, new RegExp(`Run \`oam self-update\` to get oam ${FLOOR_RE} or newer\\.`));
     assert.ok(!/oamjs\.org/.test(text), text);
   });
 
@@ -621,6 +597,9 @@ function runLauncher(
         OAM_BIN: process.execPath,
         ...extraEnv,
       },
+      // An empty cwd: a spawned `node run <entry>` (OAM_BIN = this Node) must
+      // fail to find a script called "run", which only holds if the cwd has none.
+      cwd: EMPTY,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -665,7 +644,7 @@ function runLauncher(
 }
 
 type McpResponse = { id?: number; result?: { serverInfo?: { name?: string }; tools?: unknown[] } };
-type McpSession = LauncherRun & { responses: McpResponse[]; timedOut: boolean };
+type McpSession = LauncherRun & { responses: McpResponse[]; nonJson: string[]; timedOut: boolean };
 
 /**
  * Run the REAL bin entry as an MCP host would: send `initialize`, and only once
@@ -685,12 +664,17 @@ function runMcpSession(extraEnv: Record<string, string>, nodeArgs: string[] = []
   return new Promise((resolvePromise) => {
     const child = spawn(process.execPath, [...nodeArgs, launcherPath], {
       env: { PATH: process.env.PATH ?? "", TAILSCALE_MCP_RUNTIME: "node", OAM_BIN: process.execPath, ...extraEnv },
+      cwd: EMPTY,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
     let buffered = "";
     const responses: McpResponse[] = [];
+    // A stray non-JSON stdout line would otherwise throw out of this 'data'
+    // handler as an uncaught exception and kill the test runner; collect it so
+    // the assertion's summary can show it instead.
+    const nonJson: string[] = [];
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -704,7 +688,13 @@ function runMcpSession(extraEnv: Record<string, string>, nodeArgs: string[] = []
         const line = buffered.slice(0, nl).trim();
         buffered = buffered.slice(nl + 1);
         if (!line) continue;
-        const msg = JSON.parse(line) as McpResponse;
+        let msg: McpResponse;
+        try {
+          msg = JSON.parse(line) as McpResponse;
+        } catch {
+          nonJson.push(line);
+          continue;
+        }
         responses.push(msg);
         if (msg.id === 1) {
           send(
@@ -726,7 +716,7 @@ function runMcpSession(extraEnv: Record<string, string>, nodeArgs: string[] = []
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      resolvePromise({ stdout, stderr, code, signal, responses, timedOut });
+      resolvePromise({ stdout, stderr, code, signal, responses, nonJson, timedOut });
     });
     send(child, {
       jsonrpc: "2.0",
@@ -932,13 +922,10 @@ describe("launcher TAILSCALE_MCP_RUNTIME dispatch", () => {
     // stores the trailing space. `oam` exits 1 here because noOam() leaves nothing to
     // run, which is the point: its own diagnostic is the correct one and this
     // catches a membership test that would bury it under a spurious warning.
-    const runs = await Promise.all(
-      ["node", "NODE", "node ", " Auto", "auto", "oam"].map(
-        async (value) =>
-          [value, (await runLauncher(noOam({ TAILSCALE_MCP_RUNTIME: value, TAILSCALE_API_KEY: KEY }))).stderr] as const,
-      ),
-    );
-    for (const [value, stderr] of runs) {
+    // Sequential, not Promise.all: each run is a full launcher boot, and six at
+    // once on a contended box pushes individual runs toward their timeout.
+    for (const value of ["node", "NODE", "node ", " Auto", "auto", "oam"]) {
+      const { stderr } = await runLauncher(noOam({ TAILSCALE_MCP_RUNTIME: value, TAILSCALE_API_KEY: KEY }));
       assert.ok(
         !/unrecognized TAILSCALE_MCP_RUNTIME/.test(stderr),
         `TAILSCALE_MCP_RUNTIME=${value} is recognized and must not warn, got: ${JSON.stringify(stderr)}`,
@@ -950,16 +937,17 @@ describe("launcher TAILSCALE_MCP_RUNTIME dispatch", () => {
     // A security opt-in that silently did not take is the failure worth a line:
     // "yes" reads as a request for the sandbox, and the server ran without it.
     // "0" and "false " are a deliberate off and stay quiet, as in env-flag.ts.
-    const [warned, quiet, off, offTrimmed] = await Promise.all(
-      ["yes", "TRUE ", "0", "false "].map(
-        async (value) =>
-          (
-            await runLauncher(
-              noOam({ TAILSCALE_MCP_RUNTIME: "node", TAILSCALE_MCP_SANDBOX: value, TAILSCALE_API_KEY: KEY }),
-            )
-          ).stderr,
-      ),
-    );
+    // Sequential for the same reason as the case above.
+    const stderrFor = async (value: string) =>
+      (
+        await runLauncher(
+          noOam({ TAILSCALE_MCP_RUNTIME: "node", TAILSCALE_MCP_SANDBOX: value, TAILSCALE_API_KEY: KEY }),
+        )
+      ).stderr;
+    const warned = await stderrFor("yes");
+    const quiet = await stderrFor("TRUE ");
+    const off = await stderrFor("0");
+    const offTrimmed = await stderrFor("false ");
     assert.match(warned, /TAILSCALE_MCP_SANDBOX="yes" is not 1 or true -- the sandbox is NOT enabled./, warned);
     assert.ok(!/is not 1 or true/.test(quiet), `"TRUE " enables the sandbox and must not warn, got: ${quiet}`);
     assert.ok(!/is not 1 or true/.test(off), `"0" is an explicit off and must not warn, got: ${off}`);
@@ -990,7 +978,8 @@ describe("launcher TAILSCALE_MCP_RUNTIME dispatch", () => {
     // takes it, since `node --version` clears the floor, and the launcher spawns
     // `node run <entry> -- `. Node has no `run` subcommand, so it treats the
     // literal "run" argument as a script path, fails to resolve it and exits 1.
-    // No oam behaviour is involved; the dependence is on that argv shape.
+    // No oam behaviour is involved; the dependence is on that argv shape, and
+    // on runLauncher's empty cwd holding no file called "run".
     const { code, stderr } = await runLauncher({ TAILSCALE_MCP_RUNTIME: "oam", TAILSCALE_API_KEY: KEY });
     // Drop launchChild's exit handler and the parent simply drains once the
     // child handle closes: exit 0 after a crashed server, with byte-identical
@@ -1039,7 +1028,7 @@ describe("launcher on an oam host", () => {
       const run = await runLauncher(
         { TAILSCALE_MCP_RUNTIME: runtime, TAILSCALE_API_KEY: KEY },
         ["--version"],
-        preload("0.22.0"),
+        preload(FLOOR),
       );
       assert.equal(printedVersion(run), true, `TAILSCALE_MCP_RUNTIME=${runtime} -> ${JSON.stringify(run)}`);
       assert.match(run.stderr, IN_PROCESS);
@@ -1050,7 +1039,7 @@ describe("launcher on an oam host", () => {
     const run = await runLauncher(
       { TAILSCALE_MCP_RUNTIME: "auto", TAILSCALE_MCP_SANDBOX: "1", TAILSCALE_API_KEY: KEY },
       ["--version"],
-      preload("0.22.0"),
+      preload(FLOOR),
     );
     assert.equal(printedVersion(run), false, `the sandbox must force a spawn, got ${JSON.stringify(run)}`);
     assert.notEqual(run.code, 0);
@@ -1064,7 +1053,7 @@ describe("launcher on an oam host", () => {
     const run = await runLauncher(
       { TAILSCALE_MCP_RUNTIME: "auto", TAILSCALE_API_KEY: KEY },
       ["--version"],
-      preload("0.17.0"),
+      preload(BELOW),
     );
     assert.equal(printedVersion(run), false, `a below-floor host must not shortcut, got ${JSON.stringify(run)}`);
     assert.notEqual(run.code, 0);
@@ -1155,7 +1144,9 @@ describe("launcher with no usable oam", () => {
       assert.equal(printedVersion(run), true, `the Node child must still serve: ${JSON.stringify(run)}`);
       assert.match(
         run.stderr,
-        /this process is oam 0\.9\.0, older than 0\.22\.0, and no newer oam was found; running on .*node/,
+        new RegExp(
+          `this process is oam 0\\.9\\.0, older than ${FLOOR_RE}, and no newer oam was found; running on .*node`,
+        ),
       );
       // Served by the child, not in the launcher process: argv[1] was never
       // pointed at dist/index.js.
@@ -1189,7 +1180,7 @@ describe("launcher with no usable oam", () => {
     const run = await runLauncher(
       noOam({ TAILSCALE_MCP_RUNTIME: "node", TAILSCALE_API_KEY: KEY }, [NODE_DIR]),
       ["--version"],
-      preload("0.22.0"),
+      preload(FLOOR),
     );
     assert.equal(printedVersion(run), true, JSON.stringify(run));
     assert.match(run.stderr, NOT_IN_PROCESS);
@@ -1203,7 +1194,7 @@ describe("launcher with no usable oam", () => {
     const run = await runLauncher(
       noOam({ TAILSCALE_MCP_RUNTIME: "node", TAILSCALE_MCP_SANDBOX: "1", TAILSCALE_API_KEY: KEY }, [NODE_DIR]),
       ["--version"],
-      preload("0.22.0"),
+      preload(FLOOR),
     );
     assert.equal(printedVersion(run), true, JSON.stringify(run));
     assert.match(run.stderr, NOT_IN_PROCESS);
@@ -1243,7 +1234,7 @@ describe("launcher with no usable oam", () => {
     const run = await runLauncher(
       noOam({ TAILSCALE_MCP_RUNTIME: "auto", TAILSCALE_MCP_SANDBOX: "1", TAILSCALE_API_KEY: KEY }),
       ["--version"],
-      preload("0.22.0"),
+      preload(FLOOR),
     );
     assert.equal(printedVersion(run), true, JSON.stringify(run));
     assert.match(run.stderr, IN_PROCESS);
@@ -1258,11 +1249,14 @@ describe("launcher with no usable oam", () => {
     const run = await runLauncher(
       noOam({ TAILSCALE_MCP_RUNTIME: "oam", TAILSCALE_MCP_SANDBOX: "1", TAILSCALE_API_KEY: KEY }),
       ["--version"],
-      preload("0.22.0"),
+      preload(FLOOR),
     );
     assert.equal(run.code, 1, JSON.stringify(run));
     assert.equal(run.stdout.trim(), "", "nothing may be served");
-    assert.match(run.stderr, /TAILSCALE_MCP_RUNTIME=oam but no usable oam \(0\.22\.0 or newer\) was found/);
+    assert.match(
+      run.stderr,
+      new RegExp(`TAILSCALE_MCP_RUNTIME=oam but no usable oam \\(${FLOOR_RE} or newer\\) was found`),
+    );
   });
 });
 
@@ -1318,7 +1312,9 @@ describe("launcher host oam as a discovery candidate", () => {
       assert.equal(aboutHost.length, 1, `expected only the handoff line, got: ${JSON.stringify(run.stderr)}`);
       assert.match(
         aboutHost[0],
-        /^tailscale-mcp: this process is oam 0\.9\.0, older than 0\.22\.0, and no newer oam was found; running on .*node/,
+        new RegExp(
+          `^tailscale-mcp: this process is oam 0\\.9\\.0, older than ${FLOOR_RE}, and no newer oam was found; running on .*node`,
+        ),
       );
       // Everything else printed is the sandbox notice, and only when asked for.
       const others = notes.filter((line) => line !== aboutHost[0]);
@@ -1342,9 +1338,12 @@ describe("launcher host oam as a discovery candidate", () => {
       host,
     );
     assert.equal(code, 1, stderr);
-    assert.match(stderr, /TAILSCALE_MCP_RUNTIME=oam but no usable oam \(0\.22\.0 or newer\) was found/);
-    assert.ok(stderr.includes(`this process (${host}) is oam 0.9.0, older than 0.22.0`), stderr);
-    assert.match(stderr, /Run `oam self-update` to get oam 0\.22\.0 or newer\./);
+    assert.match(
+      stderr,
+      new RegExp(`TAILSCALE_MCP_RUNTIME=oam but no usable oam \\(${FLOOR_RE} or newer\\) was found`),
+    );
+    assert.ok(stderr.includes(`this process (${host}) is oam 0.9.0, older than ${FLOOR}`), stderr);
+    assert.match(stderr, new RegExp(`Run \`oam self-update\` to get oam ${FLOOR_RE} or newer\\.`));
     assert.doesNotMatch(stderr, /Install oam/);
   });
 
@@ -1355,7 +1354,7 @@ describe("launcher host oam as a discovery candidate", () => {
     const run = await runLauncher(
       noOam({ TAILSCALE_MCP_RUNTIME: "auto", TAILSCALE_MCP_SANDBOX: "1", TAILSCALE_API_KEY: KEY }),
       ["--version"],
-      preload("0.22.0"),
+      preload(FLOOR),
       hostOamBinary(),
     );
     // The spawned binary is really Node, which has no `run` subcommand: it
@@ -1401,7 +1400,9 @@ describe("launcher when the chosen oam fails to spawn", () => {
       assert.match(run.stderr, /failed to launch oam at .*; using Node instead\./);
       assert.match(
         run.stderr,
-        /this process is oam 0\.9\.0, older than 0\.22\.0, and the newer oam would not start; running on .*node/,
+        new RegExp(
+          `this process is oam 0\\.9\\.0, older than ${FLOOR_RE}, and the newer oam would not start; running on .*node`,
+        ),
       );
       assert.match(run.stderr, NOT_IN_PROCESS);
       const notices = sandboxNotices(run.stderr);
@@ -1426,7 +1427,7 @@ describe("launcher when the chosen oam fails to spawn", () => {
         TAILSCALE_API_KEY: KEY,
         OAM_BIN: process.execPath,
       }),
-      preload("0.22.0", FAIL_FIRST_SPAWN),
+      preload(FLOOR, FAIL_FIRST_SPAWN),
     );
     const summary = JSON.stringify({ ...run, stdout: run.stdout.slice(0, 300) });
     assert.equal(run.timedOut, false, `the session hung: ${summary}`);
@@ -1437,7 +1438,7 @@ describe("launcher when the chosen oam fails to spawn", () => {
       (byId(2)?.result?.tools?.length ?? 0) > 0,
       `tools/list, sent after initialize, went unanswered: ${summary}`,
     );
-    assert.match(run.stderr, /failed to launch oam at .*; using this oam 0\.22\.0 process instead\./);
+    assert.match(run.stderr, new RegExp(`failed to launch oam at .*; using this oam ${FLOOR_RE} process instead\\.`));
     assert.match(run.stderr, IN_PROCESS);
     // The fresh oam was the only thing that could apply --permission.
     const notices = sandboxNotices(run.stderr);
@@ -1559,7 +1560,7 @@ describe("launcher findOamShim", { skip: !isWin }, () => {
       // PATH, so a real one there would be chosen before the note is printed.
       const { code, stderr } = await runLauncher(noOam({ TAILSCALE_MCP_RUNTIME: "oam" }, [shimDir]));
       assert.equal(code, 1, `TAILSCALE_MCP_RUNTIME=oam must hard-fail here, got ${code}`);
-      assert.match(stderr, /no usable oam \(0\.22\.0 or newer\) was found/);
+      assert.match(stderr, new RegExp(`no usable oam \\(${FLOOR_RE} or newer\\) was found`));
       // The PATH, not just the sentence: "found <path>" is the whole reason the
       // branch exists, and asserting only the static half would pass against a
       // hardcoded string that names nothing.
@@ -1629,10 +1630,17 @@ describe("launcher: planned in-process load with no dist/index.js", () => {
           stdio: ["ignore", "ignore", "pipe"],
         });
         let err = "";
+        // Same deadline as runLauncher: a launcher that hangs instead of
+        // printing its diagnostic fails here with what it wrote, not at the
+        // runner's much later test timeout.
+        const timer = setTimeout(() => child.kill(), 45_000);
         child.stderr.on("data", (b) => {
           err += b;
         });
-        child.on("close", (c) => done({ code: c, stderr: err }));
+        child.on("close", (c) => {
+          clearTimeout(timer);
+          done({ code: c, stderr: err });
+        });
       });
       assert.equal(code, 1, stderr);
       assert.match(stderr, /tailscale-mcp: could not load the server/);

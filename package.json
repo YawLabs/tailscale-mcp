@@ -36,7 +36,6 @@
     "vscode"
   ],
   "type": "module",
-  "main": "dist/index.js",
   "bin": {
     "tailscale-mcp": "bin/tailscale-mcp.mjs"
   },
