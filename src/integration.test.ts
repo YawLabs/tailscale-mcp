@@ -49,9 +49,15 @@ import { describe, it } from "node:test";
 
 const CREDENTIAL_VARS = ["TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"];
 
+// Same rules as api.ts hasUsableCredentials: values are trimmed (whitespace-only
+// is set but unusable), and an API key wins whenever it is set at all, so a
+// blank one shadows a valid OAuth pair. Counting either as usable would run the
+// suite into a wall of auth failures instead of skipping it.
+const isSet = (name: string): boolean => (process.env[name]?.trim() ?? "") !== "";
 const hasCredentials =
-  !!process.env.TAILSCALE_API_KEY ||
-  (!!process.env.TAILSCALE_OAUTH_CLIENT_ID && !!process.env.TAILSCALE_OAUTH_CLIENT_SECRET);
+  process.env.TAILSCALE_API_KEY !== undefined
+    ? isSet("TAILSCALE_API_KEY")
+    : isSet("TAILSCALE_OAUTH_CLIENT_ID") && isSet("TAILSCALE_OAUTH_CLIENT_SECRET");
 
 const optedIn = process.env.RUN_INTEGRATION_TESTS === "1";
 const runIntegration = optedIn && hasCredentials;
@@ -585,7 +591,7 @@ describe("Integration: ACL preview response shape", { skip: !runIntegration }, (
  */
 describe("Integration: declared result-size caps vs real responses", { skip: !runIntegration }, () => {
   it("keeps every capped tool's live response inside its declared cap", async (t) => {
-    const { MAX_RESULT_SIZE_CHARS, LARGE_RESULT_TOOLS } = await import("./server-wiring.js");
+    const { MAX_RESULT_SIZE_CHARS, LARGE_RESULT_TOOLS, wrapToolHandler } = await import("./server-wiring.js");
     const { deviceTools } = await import("./tools/devices.js");
     const { userTools } = await import("./tools/users.js");
     const { aclTools } = await import("./tools/acl.js");
@@ -619,7 +625,12 @@ describe("Integration: declared result-size caps vs real responses", { skip: !ru
       assert.ok(LARGE_RESULT_TOOLS.includes(name), `${name} should be in LARGE_RESULT_TOOLS`);
       const res = await run();
       assert.equal(res.ok, true, `${name} failed: ${res.error ?? "(no error)"}`);
-      const size = (res.rawBody ?? JSON.stringify(res.data ?? {})).length;
+      // Measure the text the client actually receives: wrapToolHandler
+      // pretty-prints `data` (indent 2), which is materially longer than a
+      // compact JSON.stringify of the same value. Re-wrapping the result we
+      // already have keeps this to one API call per tool.
+      const wrapped = await wrapToolHandler({ handler: async () => res })({});
+      const size = wrapped.content[0]?.text.length ?? 0;
       t.diagnostic(`${name}: ${size} chars (declared cap ${MAX_RESULT_SIZE_CHARS})`);
       assert.ok(
         size <= MAX_RESULT_SIZE_CHARS,

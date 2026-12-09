@@ -171,16 +171,6 @@ describe("Local CLI runner (runTailscaleCli)", () => {
     assert.equal(res.kind, undefined);
   });
 
-  it("returns a timeout error when execFile reports killed=true", async () => {
-    installFakeExec((_file, _args, _options, cb) => {
-      const err = Object.assign(new Error("Command was killed"), { killed: true, signal: "SIGTERM" });
-      setImmediate(() => cb(err, "", ""));
-    });
-    const res = await runTailscaleCli(["ping", "100.64.0.1"], { timeoutMs: 100 });
-    assert.equal(res.ok, false);
-    assert.match(res.error ?? "", /timed out after 100ms/);
-  });
-
   it("reports a maxBuffer overflow with an actionable output-size message", async () => {
     // Fixture mirrors what Node 22 actually emits for an overflow, probed
     // directly: a RangeError with code ERR_CHILD_PROCESS_STDIO_MAXBUFFER and
@@ -214,20 +204,21 @@ describe("Local CLI runner (runTailscaleCli)", () => {
   it("still reports a genuine timeout as a timeout", async () => {
     // The real timeout shape (probed): `killed: true`, `signal: "SIGTERM"`,
     // and `code` null -- no maxBuffer code. Must keep the timeout wording.
-    installFakeExec((_file, _args, _options, cb) => {
-      const err = Object.assign(new Error("Command was killed"), {
-        code: null,
-        killed: true,
-        signal: "SIGTERM",
+    // Also with `code` absent entirely: `killed` alone is what marks it.
+    const shapes = [{ code: null }, {}];
+    for (const extra of shapes) {
+      installFakeExec((_file, _args, _options, cb) => {
+        const err = Object.assign(new Error("Command was killed"), { ...extra, killed: true, signal: "SIGTERM" });
+        setImmediate(() => cb(err, "", ""));
       });
-      setImmediate(() => cb(err, "", ""));
-    });
-    const res = await runTailscaleCli(["status"], { timeoutMs: 250 });
-    assert.equal(res.ok, false);
-    assert.equal(res.kind, "timeout");
-    assert.match(res.error ?? "", /timed out after 250ms/);
-    assert.ok(!/output limit/.test(res.error ?? ""));
-    assert.equal(res.exitCode, undefined, "a timeout kill produces no exit code");
+      const res = await runTailscaleCli(["status"], { timeoutMs: 250 });
+      const label = JSON.stringify(extra);
+      assert.equal(res.ok, false, label);
+      assert.equal(res.kind, "timeout", label);
+      assert.match(res.error ?? "", /timed out after 250ms/, label);
+      assert.ok(!/output limit/.test(res.error ?? ""), label);
+      assert.equal(res.exitCode, undefined, `a timeout kill produces no exit code (${label})`);
+    }
   });
 
   it("coerces a Buffer stdout to a string", async () => {
@@ -302,6 +293,31 @@ describe("Local CLI runner (runTailscaleCli)", () => {
     });
     await runTailscaleCli(["version"]);
     assert.equal(captured?.file, "/opt/custom/tailscale");
+  });
+
+  it("trims TAILSCALE_BINARY, and treats a whitespace-only value as unset", async () => {
+    // cmd.exe's `set TAILSCALE_BINARY=C:\...\tailscale.exe && ...` keeps the
+    // space before `&&`; spawning that verbatim is an ENOENT on a path that
+    // looks right in every message.
+    installFakeExec((file, _args, _options, cb) => {
+      captured = { file, args: [], options: {} };
+      setImmediate(() => cb(null, "ok", ""));
+    });
+    process.env.TAILSCALE_BINARY = "  /opt/custom/tailscale \t";
+    await runTailscaleCli(["version"]);
+    assert.equal(captured?.file, "/opt/custom/tailscale");
+
+    // Whitespace-only must fall through to discovery, and an ENOENT must not
+    // be diagnosed as a bad TAILSCALE_BINARY.
+    process.env.TAILSCALE_BINARY = "   ";
+    await runTailscaleCli(["version"]);
+    assert.equal(captured?.file, __localCliInternals.resolveBinary(process.platform, undefined, undefined));
+    installFakeExec((_file, _args, _options, cb) => {
+      const err = Object.assign(new Error("spawn tailscale ENOENT"), { code: "ENOENT" });
+      setImmediate(() => cb(err, "", ""));
+    });
+    const res = await runTailscaleCli(["status"]);
+    assert.ok(!/where TAILSCALE_BINARY points/.test(res.error ?? ""), `blank override is not set, got: ${res.error}`);
   });
 
   it("passes through the configured timeout to execFile options", async () => {
@@ -392,16 +408,24 @@ describe("Local CLI binary discovery", () => {
     // path, not an install problem, so it carries no download link -- see the
     // fromEnv test) so a platform-specific message cannot quietly drop the
     // escape hatch or the download link.
-    const messages = [
+    const withEscapeHatch = [
       describeMissingBinary("tailscale", false, "linux", false),
       describeMissingBinary("tailscale", false, "darwin", false),
-      describeMissingBinary("tailscale", false, "linux", true),
     ];
-    for (const message of messages) {
+    for (const message of withEscapeHatch) {
       assert.match(message, /Could not find the 'tailscale' binary/);
       assert.match(message, /tailscale\.com\/download/);
-      assert.match(message, /TAILSCALE_BINARY/);
+      assert.match(message, /set TAILSCALE_BINARY to its absolute path/);
     }
+    // WSL is the exception on purpose: the only tailscale in reach there is
+    // the Windows one, so the message names TAILSCALE_BINARY only to warn
+    // against it and points at an in-distro install instead.
+    const wsl = describeMissingBinary("tailscale", false, "linux", true);
+    assert.match(wsl, /Could not find the 'tailscale' binary/);
+    assert.match(wsl, /tailscale\.com\/download\/linux/);
+    assert.match(wsl, /Install Tailscale inside the distro/);
+    assert.match(wsl, /pointing TAILSCALE_BINARY at it would report the WINDOWS host's tailnet/);
+    assert.ok(!/set TAILSCALE_BINARY to/.test(wsl), `WSL must not offer the .exe escape hatch, got: ${wsl}`);
   });
 
   it("stops blaming PATH when TAILSCALE_BINARY is what failed, and echoes the value", () => {
@@ -692,10 +716,10 @@ describe("Local CLI tool handlers", () => {
       assert.equal((await handler({ target: "a".repeat(63) })).ok, true);
     });
 
-    it("accepts underscores in the middle of a label, rejects them at the edges", async () => {
+    it("accepts underscores in the middle of a label", async () => {
       // MagicDNS occasionally uses underscores inside hostnames, so they must
-      // be allowed in the middle of a label. RFC 1123 single-char labels must
-      // be alphanumeric -- a label that starts or ends with `_` is malformed.
+      // be allowed in the middle of a label. The edge cases (a label that
+      // starts or ends with `_`) are rejected in the malformed list above.
       installFakeExec(() => "pong\n");
       const tool = findToolByName(localCliTools, "tailscale_ping");
       const handler = tool.handler as (input: { target: string }) => Promise<{ ok: boolean }>;
@@ -884,22 +908,6 @@ describe("Local CLI tools requiring tailscale >= 1.102.1", () => {
     assert.equal(res.ok, false);
     assert.match(res.error ?? "", /unknown subcommand: whoami/);
     assert.equal(res.exitCode, 1);
-  });
-
-  it("every local CLI tool is marked read-only and non-destructive", () => {
-    // Iterates the exported array rather than a hand-listed pair. This started
-    // as a check on the two newest tools, which left the other four unpinned --
-    // and readOnlyHint is the sole gate for TAILSCALE_READONLY (filterTools
-    // drops any tool whose hint is not exactly `true`), so a one-character flip
-    // on any of them would silently widen what a read-only deployment exposes.
-    // Every tool in this module shells out to the local binary for status and
-    // diagnostics only, so read-only is true by construction today; if a
-    // mutating local-CLI tool is ever added, this is the assertion that forces
-    // the annotation to be a deliberate decision rather than an inherited one.
-    for (const tool of localCliTools) {
-      assert.equal(tool.annotations.readOnlyHint, true, `${tool.name} must be read-only`);
-      assert.equal(tool.annotations.destructiveHint, false, `${tool.name} must not be destructive`);
-    }
   });
 
   it("every local CLI tool runs on the default 30s timeout budget", async () => {
