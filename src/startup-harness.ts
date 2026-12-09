@@ -33,6 +33,14 @@ export function assertAsciiStderr(stderr: string): void {
   );
 }
 
+/** What one startup spawn produced. */
+export interface StartupResult {
+  stderr: string;
+  /** null when the child was killed by a signal rather than exiting. */
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+}
+
 /**
  * Start the server with a curated env, close its stdin, and return everything
  * it wrote to stderr before shutting down.
@@ -53,16 +61,33 @@ export function assertAsciiStderr(stderr: string): void {
  * The env is built from a whitelist rather than `...process.env` so a
  * TAILSCALE_* var set by the developer's shell (or leaked by a sibling test)
  * cannot silently change what this asserts.
+ *
+ * By default it also asserts the server actually STARTED: a clean exit (code
+ * 0, no signal) and the `ready (` banner. Without that, a test that only
+ * checks a line is ABSENT -- "no tip", "no admin note" -- passes on a server
+ * that crashed during startup, since a crash prints neither. Pass
+ * `{ expectReady: false }` for a case that is meant to fail to start; the
+ * caller then owns asserting on `exitCode` via captureStartupResult.
  */
-export async function captureStartup(extraEnv: Record<string, string>): Promise<string> {
-  const captured = await new Promise<string>((resolvePromise, reject) => {
+export async function captureStartup(
+  extraEnv: Record<string, string>,
+  options: { expectReady?: boolean } = {},
+): Promise<string> {
+  return (await captureStartupResult(extraEnv, options)).stderr;
+}
+
+export async function captureStartupResult(
+  extraEnv: Record<string, string>,
+  { expectReady = true }: { expectReady?: boolean } = {},
+): Promise<StartupResult> {
+  const captured = await new Promise<StartupResult>((resolvePromise, reject) => {
     const child = spawn(process.execPath, [serverEntry], {
       env: { PATH: process.env.PATH ?? "", ...extraEnv },
       stdio: ["pipe", "ignore", "pipe"],
     });
     let stderr = "";
     let settled = false;
-    const settle = (err?: Error) => {
+    const settle = (err?: Error, exitCode: number | null = null, signal: NodeJS.Signals | null = null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -70,7 +95,7 @@ export async function captureStartup(extraEnv: Record<string, string>): Promise<
         child.kill();
         reject(err);
       } else {
-        resolvePromise(stderr);
+        resolvePromise({ stderr, exitCode, signal });
       }
     };
     const timer = setTimeout(
@@ -84,10 +109,19 @@ export async function captureStartup(extraEnv: Record<string, string>): Promise<
     child.on("error", (err) => settle(err));
     // `close` (not `exit`) -- it fires after the stdio streams have drained, so
     // the last stderr line is guaranteed to be in the buffer.
-    child.on("close", () => settle());
+    child.on("close", (code, signal) => settle(undefined, code, signal));
     // Signal EOF immediately; there is no MCP session to conduct here.
     child.stdin.end();
   });
-  assertAsciiStderr(captured);
+  assertAsciiStderr(captured.stderr);
+  if (expectReady) {
+    const where = JSON.stringify(captured.stderr);
+    assert.equal(
+      captured.exitCode,
+      0,
+      `server must exit 0 on stdin EOF; got code ${captured.exitCode}, signal ${captured.signal}: ${where}`,
+    );
+    assert.match(captured.stderr, /ready \(/, `server never printed its ready banner: ${where}`);
+  }
   return captured;
 }

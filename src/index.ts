@@ -32,8 +32,13 @@ import { buildMetaTools } from "./tools/meta.js";
 // package.json in step, and fails the build on an API newer than this floor.
 // The compare is inlined rather than shared with the launcher's parseVersion /
 // atLeast: bin/tailscale-mcp.mjs cannot be imported (its module body picks a
-// runtime and starts the server), and this guard has to run before anything
-// else in the bundle does.
+// runtime and starts the server). This guard runs as the first statement of
+// this module's body -- but ESM hoists the imports above, so every imported
+// module (the SDK, zod, api.ts, the tool registry) has already been evaluated
+// by the time it does. It therefore catches a sub-floor Node before the server
+// is built or started, not before any code in the bundle runs: an import that
+// itself uses a too-new API at module load still fails first, with that API's
+// own error rather than this message.
 const NODE_MIN = [20, 11, 0];
 function belowNodeFloor(reported: string): boolean {
   const found = /(\d+)\.(\d+)\.(\d+)/.exec(reported);
@@ -309,8 +314,11 @@ if (!cliSubcommandHandled) {
     // "minimal, core, full" string had no link to the presets it described, so
     // adding a preset left the warning telling operators their new profile was
     // invalid. Same reason the tip below derives its counts from the registry.
+    // Echoes the raw env value, not filterTools' trimmed/lowercased lookup key,
+    // so the typo is recognisable next to the config line that produced it --
+    // the launcher's unrecognized-runtime warning does the same.
     console.error(
-      `@yawlabs/tailscale-mcp: TAILSCALE_PROFILE="${unknownProfile}" is not a known profile. Valid profiles: ${Object.keys(PROFILES).join(", ")}. Falling back to no profile filter.`,
+      `@yawlabs/tailscale-mcp: TAILSCALE_PROFILE="${process.env.TAILSCALE_PROFILE}" is not a known profile. Valid profiles: ${Object.keys(PROFILES).join(", ")}. Falling back to no profile filter.`,
     );
   }
 
@@ -502,10 +510,20 @@ if (!cliSubcommandHandled) {
     const last = examples.pop();
     const exampleText =
       examples.length === 0 ? last : `${examples.join(", ")}${examples.length > 1 ? "," : ""} and ${last}`;
+    // The credential-scoping advice depends on which credential is in use. An
+    // API key wins whenever TAILSCALE_API_KEY is set at all (api.ts
+    // getAuthConfig), and hasCreds already says the winner is usable -- so OAuth
+    // is in use exactly when the key is unset. Telling an API-key operator to
+    // "scope the OAuth client itself" names a client they do not have; an API
+    // key cannot be scoped at all, so the remedy there is to switch.
+    const usingOAuth = process.env.TAILSCALE_API_KEY === undefined;
+    const scopeAdvice = usingOAuth
+      ? "Scope the Tailscale OAuth client itself to the areas you need -- that bound survives outside this process; this one does not. "
+      : "The API key in use carries its owner's full permissions and cannot be scoped; switch to an OAuth client scoped to the areas you need -- that bound survives outside this process; this one does not. ";
     console.error(
       `@yawlabs/tailscale-mcp: note -- this server can write to ${adminWritable.join(", ")}, which is tailnet-admin-equivalent. ` +
         `${exampleText}. ` +
-        "Scope the Tailscale OAuth client itself to the areas you need -- that bound survives outside this process; this one does not. " +
+        scopeAdvice +
         "TAILSCALE_WRITE_GROUPS narrows what this server exposes.",
     );
   }

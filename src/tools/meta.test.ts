@@ -136,6 +136,70 @@ describe("explainTool", () => {
   });
 });
 
+// Remedy wording for the cases where the operator's env names something the
+// filters then ignore or reject: the advice must point at the knob that is
+// actually doing the filtering, and must never suggest a typo back to them.
+describe("explainTool remedies for ignored or typo'd env", () => {
+  // dns is outside PROFILES.minimal, so with get_dns unregistered the profile
+  // is what withheld it.
+  const dnsWithheld = new Set(["list_devices", "delete_device", "get_audit"]);
+  const deleteWithheld = new Set(["list_devices", "get_dns", "get_audit"]);
+
+  it("blames the profile, not an ignored all-unknown TAILSCALE_TOOLS", () => {
+    const r = explainTool(
+      "get_dns",
+      state({ toolsEnv: "devises", toolsIgnored: true, profileEnv: "minimal", registeredNames: dnsWithheld }),
+    ) as unknown as { reason: string; toEnable: string };
+    assert.match(r.reason, /TAILSCALE_PROFILE="minimal"/);
+    assert.ok(!/TAILSCALE_TOOLS/.test(r.reason), r.reason);
+    assert.ok(!/add "dns" to TAILSCALE_TOOLS/.test(r.toEnable), r.toEnable);
+  });
+
+  it("does not blame a whitespace-only TAILSCALE_TOOLS, which parses as unset", () => {
+    const r = explainTool(
+      "get_dns",
+      state({ toolsEnv: "  ", profileEnv: "minimal", registeredNames: dnsWithheld }),
+    ) as unknown as { reason: string };
+    assert.match(r.reason, /TAILSCALE_PROFILE="minimal"/);
+  });
+
+  it("still blames TAILSCALE_TOOLS when it actually filtered", () => {
+    const r = explainTool("get_dns", state({ toolsEnv: "audit,devices", registeredNames: dnsWithheld })) as unknown as {
+      toEnable: string;
+    };
+    assert.equal(r.toEnable, 'add "dns" to TAILSCALE_TOOLS');
+  });
+
+  it("names a typo'd write grant and leaves it out of the suggested value", () => {
+    const r = explainTool(
+      "delete_device",
+      state({ writeGroupsEnv: "devises", registeredNames: deleteWithheld }),
+    ) as unknown as { reason: string; toEnable: string };
+    assert.match(r.reason, /"devises" is not a group name and grants nothing/);
+    assert.equal(r.toEnable, 'add "devices" to TAILSCALE_WRITE_GROUPS (e.g. "devices")');
+  });
+
+  it("keeps the valid names of a partially typo'd grant in the suggestion", () => {
+    const r = explainTool(
+      "delete_device",
+      state({ writeGroupsEnv: "dns,devises", registeredNames: deleteWithheld }),
+    ) as unknown as { toEnable: string };
+    assert.equal(r.toEnable, 'add "devices" to TAILSCALE_WRITE_GROUPS (e.g. "dns,devices")');
+  });
+
+  it("echoes TAILSCALE_READONLY as the operator set it, and marks an ignored TAILSCALE_TOOLS", async () => {
+    const [tool] = buildMetaTools(
+      state({ readonlyMode: true, readonlyEnv: "true", toolsEnv: "devises", toolsIgnored: true }),
+    );
+    const out = (await tool.handler({})) as { data: { activeFilters: string[] } };
+    assert.ok(out.data.activeFilters.includes("TAILSCALE_READONLY=true"), JSON.stringify(out.data.activeFilters));
+    assert.ok(
+      out.data.activeFilters.includes("TAILSCALE_TOOLS=devises (ignored: names no known group)"),
+      JSON.stringify(out.data.activeFilters),
+    );
+  });
+});
+
 describe("buildGroupReports", () => {
   it("marks a fully-served group full and adds no remedy", () => {
     const devices = buildGroupReports(state()).find((g) => g.group === "devices");
@@ -185,13 +249,29 @@ describe("buildGroupReports", () => {
 describe("the catalog tool over the real registry", () => {
   const full = buildToolGroups({ TAILSCALE_LOCAL_CLI: "1" });
 
-  it("is read-only and touches no network", () => {
+  it("is read-only and touches no network", async () => {
     const [tool] = buildMetaTools(state());
     assert.equal(tool?.annotations.readOnlyHint, true);
     assert.equal(tool?.annotations.destructiveHint, false);
     // The only tool in this server that reports its own process rather than calling
     // the API, so it cannot fail on credentials, scope or connectivity.
     assert.equal(tool?.annotations.openWorldHint, false);
+    // The annotation is a claim; prove it. Any fetch throws and is counted, so a
+    // handler that reached for the API would fail here rather than pass offline.
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = async () => {
+      fetches++;
+      throw new Error("the catalog tool must not touch the network");
+    };
+    try {
+      await tool?.handler({});
+      await tool?.handler({ toolName: "delete_device" });
+      await tool?.handler({ toolName: "tailscale_no_such_tool" });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(fetches, 0);
   });
 
   it("is not a member of the Tailscale API registry", () => {

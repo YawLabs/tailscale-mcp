@@ -95,6 +95,18 @@ function binaryCandidates(platform: string): string[] {
 }
 
 /**
+ * TAILSCALE_BINARY, trimmed; undefined when unset or whitespace-only. cmd.exe's
+ * `set TAILSCALE_BINARY=C:\...\tailscale.exe && ...` keeps the space before
+ * `&&` in the value, so an untrimmed read spawns a path that ends in a space
+ * and comes back ENOENT -- and a whitespace-only value would count as set and
+ * suppress the install-path search.
+ */
+function readBinaryOverride(): string | undefined {
+  const value = process.env.TAILSCALE_BINARY?.trim();
+  return value ? value : undefined;
+}
+
+/**
  * The binary to spawn: the operator's override, else the first install path
  * that exists, else the bare name for PATH to resolve.
  *
@@ -109,8 +121,11 @@ function binaryCandidates(platform: string): string[] {
  * install that lives somewhere else. TAILSCALE_BINARY is how to pick a
  * specific copy.
  */
-function resolveBinary(platform: string = process.platform, exists: (path: string) => boolean = existsSync): string {
-  const override = process.env.TAILSCALE_BINARY;
+function resolveBinary(
+  platform: string = process.platform,
+  exists: (path: string) => boolean = existsSync,
+  override: string | undefined = readBinaryOverride(),
+): string {
   if (override) return override;
   for (const candidate of binaryCandidates(platform)) {
     if (exists(candidate)) return candidate;
@@ -244,7 +259,7 @@ export interface RunOptions {
  * across the local-CLI tools would otherwise spawn one process per call with no
  * bound at all, and the CLI's own rate limits (netcheck, ping) are per-machine.
  *
- * A fixed cap rather than an env-tunable one: this file reads no other knob,
+ * A fixed cap rather than an env-tunable one: this file reads no other tuning knob,
  * and wiring one here would double the surface the sandbox allow-list has to
  * track (see bin/tailscale-mcp.mjs's `const env = [...]`) for a policy that is
  * about process fan-out, not operator tuning. Change the constant to change it.
@@ -286,8 +301,10 @@ function releaseCliSlot(): void {
  * here as a defense-in-depth measure.
  */
 export async function runTailscaleCli<T = unknown>(args: string[], options: RunOptions = {}): Promise<CliResult<T>> {
-  const binary = resolveBinary();
-  const fromEnv = Boolean(process.env.TAILSCALE_BINARY);
+  // Read once so the spawn target and the diagnosis cannot disagree.
+  const override = readBinaryOverride();
+  const binary = resolveBinary(process.platform, existsSync, override);
+  const fromEnv = override !== undefined;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   // Held for the WHOLE call -- spawn through callback -- so the cap counts

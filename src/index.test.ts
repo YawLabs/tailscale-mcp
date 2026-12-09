@@ -6,7 +6,8 @@
  * (buildToolGroups) for exactly that reason, but the banner assembly, the
  * warning branches and the profile-tip gate still live in the module body and
  * are only observable by running the thing. So these spawn the built server,
- * read its stderr banner, and kill it.
+ * read its stderr banner, and close its stdin so it exits on its own (see
+ * captureStartup); only the MCP-session helpers below kill the child.
  *
  * The banner is the operator's first and often only signal when debugging "why
  * do I see a different tool count than I expected", which makes it worth the
@@ -267,13 +268,31 @@ async function callMcpTool(
           }
           if (msg.id === 2) {
             clearTimeout(deadline);
-            const result = msg.result as { content?: Array<{ text?: string }>; isError?: boolean } | undefined;
-            assert.ok(!result?.isError, `${toolName} returned an error: ${result?.content?.[0]?.text}`);
-            const text = result?.content?.[0]?.text;
-            assert.equal(typeof text, "string", `${toolName} returned no text content`);
-            resolvePromise(JSON.parse(text as string) as Record<string, unknown>);
+            // The deadline is cleared, so a throw here would escape from the
+            // stream's event emitter and leave this promise pending forever --
+            // route every failure through reject instead.
+            try {
+              const result = msg.result as { content?: Array<{ text?: string }>; isError?: boolean } | undefined;
+              assert.ok(!result?.isError, `${toolName} returned an error: ${result?.content?.[0]?.text}`);
+              const text = result?.content?.[0]?.text;
+              assert.equal(typeof text, "string", `${toolName} returned no text content`);
+              resolvePromise(JSON.parse(text as string) as Record<string, unknown>);
+            } catch (err) {
+              reject(err instanceof Error ? err : new Error(String(err)));
+            }
           }
         }
+      });
+      // A child that dies before answering (or never spawns) must fail the
+      // call now, not after the 15s deadline. Rejecting an already-settled
+      // promise is a no-op, so the close that follows a success is harmless.
+      child.on("error", (err) => {
+        clearTimeout(deadline);
+        reject(err);
+      });
+      child.on("close", (code) => {
+        clearTimeout(deadline);
+        reject(new Error(`server exited (code ${code}) before answering tools/call for ${toolName}`));
       });
       child.stdin.write(
         JSON.stringify({
@@ -331,13 +350,13 @@ describe("server startup banner", () => {
     // first tool call. Leading with "you have too many tools" would bury it.
     const stderr = await captureStartup({});
     assert.match(stderr, /ready \(\d+ tools \+ catalog\)/, "the server must still start and report its count");
-    assert.ok(!/tip/.test(stderr), `tip must be suppressed without creds, got: ${JSON.stringify(stderr)}`);
+    assert.ok(!/: tip -- /.test(stderr), `tip must be suppressed without creds, got: ${JSON.stringify(stderr)}`);
   });
 
   it("applies a profile preset and drops the tip once a filter is configured", async () => {
     const stderr = await captureStartup({ ...API_KEY, TAILSCALE_PROFILE: "minimal" });
     assert.match(stderr, /ready \(\d+ tools \+ catalog, profile=minimal\)/);
-    assert.ok(!/tip/.test(stderr), "the tip is redundant once the operator has already subset the tools");
+    assert.ok(!/: tip -- /.test(stderr), "the tip is redundant once the operator has already subset the tools");
     // The same bundle-vs-registry join as the default count above, reached by a
     // different path: the count now comes from filterTools intersecting
     // PROFILES.minimal with the groups. Worth making on both spawns, because
@@ -396,13 +415,17 @@ describe("server startup banner", () => {
     // the "tip is redundant once the operator subset the tools" gate above:
     // their subset was thrown away, so they really are running the full surface
     // and "set TAILSCALE_PROFILE=core" is the correct next step.
-    assert.match(stderr, /tip .* set TAILSCALE_PROFILE=core/);
+    assert.match(stderr, /: tip -- set TAILSCALE_PROFILE=core \(\d+ tools\)/);
   });
 
   it("warns about an unknown profile and falls back to loading everything", async () => {
     const stderr = await captureStartup({ ...API_KEY, TAILSCALE_PROFILE: "strict-mode" });
     assert.match(stderr, /TAILSCALE_PROFILE="strict-mode" is not a known profile/);
     assert.match(stderr, /Falling back to no profile filter/);
+    // The warning echoes what was SET, not filterTools' trimmed/lowercased lookup
+    // key, so the typo is recognisable next to the config line that produced it.
+    const raw = await captureStartup({ ...API_KEY, TAILSCALE_PROFILE: " Strict-Mode " });
+    assert.match(raw, /TAILSCALE_PROFILE=" Strict-Mode " is not a known profile/);
     // Both sides read PROFILES. The warning used to carry a hand-written
     // "minimal, core, full", so adding a preset would have left the one message
     // that enumerates the valid profiles calling the new one invalid -- and an
@@ -588,14 +611,15 @@ describe("tool _meta over a live session", () => {
     assert.deepEqual(flagged, [], "forced approval must be strictly opt-in");
   });
 
-  // 60s, not the 45s the sibling single-session cases scale to: this one runs
-  // THREE sessions in a loop and each arms its own 15s stall deadline, so 45s
-  // left zero headroom for three spawns, three JSON-RPC round trips and the
-  // assertions between them. When a session does stall, the outer node:test
-  // timeout would win the race and print "test timed out after 45000ms" in
-  // place of the inner "no MCP response within 15s; stderr so far: ...", which
-  // is the message with the diagnosis in it. The extra 15s is headroom for the
-  // deadline to fire first, not budget for a slower run.
+  // 60s, not the 30s the sibling single-session cases use: this one runs THREE
+  // sessions in a loop and each arms its own 15s stall deadline, so their
+  // deadlines alone sum to 45s and a 45s budget would leave zero headroom for
+  // three spawns, three JSON-RPC round trips and the assertions between them.
+  // When a session does stall, the outer node:test timeout would then win the
+  // race and print "test timed out after ...ms" in place of the inner "no MCP
+  // response within 15s; stderr so far: ...", which is the message with the
+  // diagnosis in it. The extra 15s is headroom for the deadline to fire first,
+  // not budget for a slower run.
   it("declares the size cap on exactly the large-result set, gate independent", { timeout: 60_000 }, async () => {
     // Expected is LARGE_RESULT_TOOLS filtered to the names the session actually
     // registered, not the whole list: `tailscale_local_status` is on it and only
@@ -716,7 +740,18 @@ describe("TAILSCALE_WRITE_GROUPS wiring", () => {
     // list, not the credential, and these three areas are tailnet-admin-equivalent.
     const stderr = await captureStartup({ ...API_KEY, TAILSCALE_WRITE_GROUPS: "keys" });
     assert.match(stderr, /can write to keys, which is tailnet-admin-equivalent/);
-    assert.match(stderr, /Scope the Tailscale OAuth client itself/);
+    // Under an API key there is no OAuth client to scope -- the advice must say
+    // the key itself is unscopable rather than name a client they do not have.
+    assert.match(stderr, /API key in use carries its owner's full permissions and cannot be scoped/);
+    assert.ok(!/Scope the Tailscale OAuth client itself/.test(stderr), stderr);
+    const oauth = await captureStartup({
+      TAILSCALE_OAUTH_CLIENT_ID: "cid",
+      TAILSCALE_OAUTH_CLIENT_SECRET: "csecret",
+      TAILSCALE_WRITE_GROUPS: "keys",
+    });
+    assert.match(oauth, /can write to keys, which is tailnet-admin-equivalent/);
+    assert.match(oauth, /Scope the Tailscale OAuth client itself/);
+    assert.ok(!/API key in use/.test(oauth), oauth);
     // Silent when the grant excludes all three, so it does not become noise.
     const quiet = await captureStartup({ ...API_KEY, TAILSCALE_WRITE_GROUPS: "devices" });
     assert.ok(!/admin-equivalent/.test(quiet), "must not fire on a non-admin grant");
@@ -730,6 +765,11 @@ describe("TAILSCALE_WRITE_GROUPS wiring", () => {
     // heard less.
     const stderr = await captureStartup({ ...API_KEY });
     assert.match(stderr, /can write to keys, users, acl, which is tailnet-admin-equivalent/);
+    // All three examples, joined into one sentence.
+    assert.match(
+      stderr,
+      /asks for, tailscale_update_user_role accepts "owner", and tailscale_update_acl rewrites policy for every principal\./,
+    );
   });
 
   it("stays quiet about admin equivalence with no credentials, and under readonly", async () => {

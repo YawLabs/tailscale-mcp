@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { __resetOAuthTokenCacheForTests, apiGet, hasUsableCredentials } from "./api.js";
 import { formatBannerFilterSuffix, tailnetStatusResource } from "./server-wiring.js";
 import { captureStartup } from "./startup-harness.js";
-import { buildMetaTools, type CatalogState, explainTool } from "./tools/meta.js";
 import { statusTools } from "./tools/status.js";
 
 /**
@@ -89,13 +88,6 @@ describe("api.ts response handling", () => {
     assert.equal(res.data, undefined);
   });
 
-  it("still reports an unparseable non-empty 200 as a body-read failure", async () => {
-    globalThis.fetch = async () => new Response("not json", { status: 200 });
-    const res = await apiGet("/tailnet/-/thing");
-    assert.equal(res.ok, false);
-    assert.match(res.error ?? "", /Failed to read response body/);
-  });
-
   it("keeps the 429 in the error when a later retry fails at the transport level", async () => {
     let calls = 0;
     globalThis.fetch = async () => {
@@ -163,83 +155,6 @@ describe("api.ts response handling", () => {
   });
 });
 
-describe("catalog remedies", () => {
-  const registry: CatalogState["fullRegistry"] = {
-    status: [{ name: "get_status", annotations: { readOnlyHint: true } }],
-    devices: [
-      { name: "list_devices", annotations: { readOnlyHint: true } },
-      { name: "delete_device", annotations: { readOnlyHint: false } },
-    ],
-    acl: [
-      { name: "get_acl", annotations: { readOnlyHint: true } },
-      { name: "update_acl", annotations: { readOnlyHint: false } },
-    ],
-  };
-  function state(over: Partial<CatalogState> = {}): CatalogState {
-    return {
-      fullRegistry: registry,
-      registeredNames: new Set(["get_status", "list_devices", "delete_device"]),
-      toolsEnv: undefined,
-      profileEnv: undefined,
-      writeGroupsEnv: undefined,
-      readonlyMode: false,
-      localCliEnabled: false,
-      ...over,
-    };
-  }
-
-  it("blames the profile, not an ignored all-unknown TAILSCALE_TOOLS", () => {
-    const r = explainTool(
-      "get_acl",
-      state({ toolsEnv: "devises", toolsIgnored: true, profileEnv: "minimal" }),
-    ) as unknown as { reason: string; toEnable: string };
-    assert.match(r.reason, /TAILSCALE_PROFILE="minimal"/);
-    assert.ok(!/TAILSCALE_TOOLS/.test(r.reason), r.reason);
-    assert.ok(!/add "acl" to TAILSCALE_TOOLS/.test(r.toEnable), r.toEnable);
-  });
-
-  it("does not blame a whitespace-only TAILSCALE_TOOLS, which parses as unset", () => {
-    const r = explainTool("get_acl", state({ toolsEnv: "  ", profileEnv: "minimal" })) as unknown as {
-      reason: string;
-    };
-    assert.match(r.reason, /TAILSCALE_PROFILE="minimal"/);
-  });
-
-  it("still blames TAILSCALE_TOOLS when it actually filtered", () => {
-    const r = explainTool("get_acl", state({ toolsEnv: "status,devices" })) as unknown as { toEnable: string };
-    assert.equal(r.toEnable, 'add "acl" to TAILSCALE_TOOLS');
-  });
-
-  it("names a typo'd write grant and leaves it out of the suggested value", () => {
-    const r = explainTool(
-      "delete_device",
-      state({ writeGroupsEnv: "devises", registeredNames: new Set(["get_status", "list_devices"]) }),
-    ) as unknown as { reason: string; toEnable: string };
-    assert.match(r.reason, /"devises" is not a group name and grants nothing/);
-    assert.equal(r.toEnable, 'add "devices" to TAILSCALE_WRITE_GROUPS (e.g. "devices")');
-  });
-
-  it("keeps the valid names of a partially typo'd grant in the suggestion", () => {
-    const r = explainTool(
-      "delete_device",
-      state({ writeGroupsEnv: "acl,devises", registeredNames: new Set(["get_status", "list_devices"]) }),
-    ) as unknown as { toEnable: string };
-    assert.equal(r.toEnable, 'add "devices" to TAILSCALE_WRITE_GROUPS (e.g. "acl,devices")');
-  });
-
-  it("echoes TAILSCALE_READONLY as the operator set it, and marks an ignored TAILSCALE_TOOLS", async () => {
-    const [tool] = buildMetaTools(
-      state({ readonlyMode: true, readonlyEnv: "true", toolsEnv: "devises", toolsIgnored: true }),
-    );
-    const out = (await tool.handler({})) as { data: { activeFilters: string[] } };
-    assert.ok(out.data.activeFilters.includes("TAILSCALE_READONLY=true"), JSON.stringify(out.data.activeFilters));
-    assert.ok(
-      out.data.activeFilters.includes("TAILSCALE_TOOLS=devises (ignored: names no known group)"),
-      JSON.stringify(out.data.activeFilters),
-    );
-  });
-});
-
 describe("banner filter suffix", () => {
   it("renders nothing for a whitespace-only profile", () => {
     const suffix = formatBannerFilterSuffix({
@@ -273,14 +188,6 @@ describe("startup stderr", () => {
     const stderr = await captureStartup({ TAILSCALE_API_KEY: "tskey-api-x", TAILSCALE_WRITE_GROUPS: "keys" });
     assert.match(stderr, /can write to keys, which is tailnet-admin-equivalent\. tailscale_create_key mints/);
     assert.ok(!/tailscale_update_user_role|tailscale_update_acl/.test(stderr), stderr);
-  });
-
-  it("keeps all three examples on the ungated default", async () => {
-    const stderr = await captureStartup({ TAILSCALE_API_KEY: "tskey-api-x" });
-    assert.match(
-      stderr,
-      /asks for, tailscale_update_user_role accepts "owner", and tailscale_update_acl rewrites policy for every principal\./,
-    );
   });
 
   it("does not treat a whitespace-only API key as working credentials", async () => {

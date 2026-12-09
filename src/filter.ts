@@ -37,6 +37,9 @@ export interface FilterResult<T> {
   // tool registry have drifted -- a package bug, not operator error -- so
   // callers should word that warning differently. Absent when empty.
   unknownProfileGroups?: string[];
+  // The normalized (trimmed, lowercased) lookup key that matched no preset.
+  // A flag plus a test handle, not display text: a warning shown to the
+  // operator should echo the raw TAILSCALE_PROFILE value instead.
   unknownProfile?: string;
   profileGroups?: string[];
   // Parsed, non-empty TAILSCALE_TOOLS list when it actually filtered. Absent
