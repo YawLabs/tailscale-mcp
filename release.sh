@@ -287,6 +287,40 @@ test_count_from_log() {
   grep -E '^(#|ℹ) tests [0-9]+' "$1" | tail -1 | awk '{print $3}' || true
 }
 
+# True for the only GitHub token kind that can publish io.github.YawLabs/*:
+# a classic personal access token (ghp_). The registry refuses other kinds at
+# login with a 401 -- "This type of token is not accepted" -- including the
+# gho_ OAuth token `gh auth token` returns after a browser `gh auth login`
+# (v0.26.0's step 7 died on exactly that, after npm and the GitHub release
+# had shipped). A fine-grained github_pat_ token logs in, but cannot be
+# relied on to read org roles, and the interactive `mcp-publisher login
+# github` device flow cannot read them at all: its session publishes only
+# io.github.<user>/*, and an org namespace gets a 403. So the classic PAT
+# with read:org it is. The registry started refusing gho_ on 2026-12-06
+# (GHSA-gffq-g4jm-4rph, upstream 37538c7 "Tighten GitHub token validation");
+# 0.25.1 had published with `gh auth token` on 2026-11-30.
+registry_token_accepted() {
+  case "$1" in
+    ghp_*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The mcp-publisher release asset arch: amd64 or arm64. On Windows it comes
+# from the environment, not `uname -m`: Git Bash is an x64 build, and under
+# x64 emulation on an ARM64 machine it reports x86_64 -- and so do
+# PROCESSOR_ARCHITECTURE (AMD64) and PROCESSOR_ARCHITEW6432 (unset), so
+# PROCESSOR_IDENTIFIER ("ARMv8 (64-bit) ...") is read too. Args: os uname-m
+# PROCESSOR_ARCHITEW6432 PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER.
+mcp_publisher_arch() {
+  if [ "$1" = "windows" ]; then
+    case "${3:-}|${4:-}|${5:-}" in
+      ARM64\|* | *\|ARM64\|* | *\|ARMv8* | *\|ARM64*) echo arm64; return ;;
+    esac
+  fi
+  echo "$2" | sed 's/x86_64/amd64/;s/aarch64/arm64/'
+}
+
 # ---- Self-test mode (no release actions, exits before version resolution) ----
 if [ "${1:-}" = "--self-test" ]; then
   echo "release.sh self-test"
@@ -326,6 +360,16 @@ if [ "${1:-}" = "--self-test" ]; then
   printf '%s\n' 'npm ERR! build failed' > "$TC_LOG"
   expect "no summary yields empty" "" "$(test_count_from_log "$TC_LOG")"
   rm -f "$TC_LOG"
+  expect "registry accepts a classic ghp_ PAT" "yes" "$(registry_token_accepted ghp_abc && echo yes || echo no)"
+  for TOK in gho_abc github_pat_abc ghs_abc ghu_abc ""; do
+    expect "registry refuses a '${TOK%abc}' token" "no" "$(registry_token_accepted "$TOK" && echo yes || echo no)"
+  done
+  expect "Git Bash under x64 emulation on ARM64 is arm64" "arm64" "$(mcp_publisher_arch windows x86_64 "" AMD64 'ARMv8 (64-bit) Family 8 Model 1')"
+  expect "native ARM64 Windows is arm64" "arm64" "$(mcp_publisher_arch windows x86_64 "" ARM64 'ARMv8 (64-bit)')"
+  expect "WOW64 on ARM64 is arm64" "arm64" "$(mcp_publisher_arch windows i686 ARM64 x86 'ARMv8 (64-bit)')"
+  expect "x64 Windows is amd64" "amd64" "$(mcp_publisher_arch windows x86_64 "" AMD64 'Intel64 Family 6 Model 154')"
+  expect "linux aarch64 is arm64" "arm64" "$(mcp_publisher_arch linux aarch64 "" "" "")"
+  expect "darwin x86_64 is amd64" "amd64" "$(mcp_publisher_arch darwin x86_64 "" "" "")"
   CL_FIXTURE=$(mktemp)
   printf '%s\n' '# Changelog' '' '## [Unreleased]' '' '## [0.1.0] -- 2026-01-01' > "$CL_FIXTURE"
   CL_OUT=$(changelog_insert_entry "$CL_FIXTURE" "## [0.2.0] -- 2026-02-02" $'### Changed\n- fix C:\\new\\temp path and \\d regex')
@@ -385,7 +429,7 @@ cd "$SCRIPT_DIR"
 
 command -v node >/dev/null || fail "node not installed"
 command -v npm >/dev/null  || fail "npm not installed"
-command -v gh >/dev/null   || fail "gh not installed (needed for step 6 release create and the step 7 registry-token fallback)"
+command -v gh >/dev/null   || fail "gh not installed (needed for step 6 release create)"
 command -v jq >/dev/null   || fail "jq not installed (needed for the server.json version sync in step 3)"
 gh auth status >/dev/null 2>&1 || fail "gh not authenticated. Workstation: 'gh auth login'. CI: GITHUB_TOKEN env var must be set."
 
@@ -417,10 +461,33 @@ assert_release_branch() {
 # local bump commit and tag to unwind before the re-run. Fetched fresh on every
 # call (same `origin` remote and transport the push below uses), never cached.
 # Only on main: the TAILSCALE_MCP_RELEASE_ALLOW_NONMAIN path does not push main.
+#
+# The exception is a resume whose push already happened: v$VERSION exists
+# locally and on origin, as the same tag object, naming HEAD. Nothing will be
+# pushed then (step 4 skips the push), so origin/main moving on past the
+# release commit is harmless -- and requiring HEAD to contain it made the
+# resume impossible, since pulling moves HEAD off the tag and the tag-at-HEAD
+# check in step 4 then refuses. That case only requires origin/main to
+# contain HEAD, i.e. the release commit really landed on main.
+# release_tag_pushed_at_head: the tag test above; reads git and origin on
+# every call. Called only in conditions (set -e does not apply there).
+release_tag_pushed_at_head() {
+  git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null || return 1
+  [ "$(git rev-parse "v${VERSION}^{commit}")" = "$(git rev-parse HEAD)" ] || return 1
+  local origin_tag_sha
+  origin_tag_sha=$(git ls-remote --tags origin "refs/tags/v${VERSION}" 2>/dev/null | awk '{print $1}' || true)
+  [ -n "$origin_tag_sha" ] && [ "$origin_tag_sha" = "$(git rev-parse "refs/tags/v${VERSION}")" ]
+}
 assert_up_to_date_with_origin() {
   [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || return 0
   git fetch --quiet origin main \
     || fail "git fetch origin main failed -- cannot confirm HEAD contains origin/main. Fix remote access and re-run."
+  if release_tag_pushed_at_head; then
+    if ! git merge-base --is-ancestor HEAD origin/main; then
+      fail "v${VERSION} is on origin at HEAD ($(git rev-parse --short HEAD)), but origin/main ($(git rev-parse --short origin/main)) does not contain that commit -- the release commit never landed on main. Resolve that before re-running."
+    fi
+    return 0
+  fi
   if ! git merge-base --is-ancestor origin/main HEAD; then
     fail "HEAD does not contain origin/main ($(git rev-parse --short origin/main)) -- local main is behind or diverged. Pull/rebase first, then re-run."
   fi
@@ -431,6 +498,36 @@ assert_up_to_date_with_origin() {
 if [ "$IS_CI" != "true" ]; then
   assert_release_branch
   assert_up_to_date_with_origin
+fi
+
+# ---- MCP Registry credential (step 7) ----
+# Checked HERE, in pre-flight, so a credential the registry will refuse stops
+# the run before anything ships -- v0.26.0 found out at step 7, after npm and
+# the GitHub release were already out. Checked again at step 7, which re-reads
+# MCP_REGISTRY_TOKEN rather than carrying this call's result over.
+#
+# The only route this script supports is MCP_REGISTRY_TOKEN set to a classic
+# PAT (ghp_) with read:org, owned by a YawLabs org Owner (see
+# registry_token_accepted for why nothing else works). There is deliberately
+# no `gh auth token` fallback any more: gh's token is a gho_ OAuth token after
+# a browser login, which the registry refuses.
+# Sets MCP_REGISTRY_LOGIN_TOKEN; MCP_REGISTRY_TOKEN itself is never rewritten.
+resolve_registry_auth() {
+  MCP_REGISTRY_LOGIN_TOKEN="${MCP_REGISTRY_TOKEN:-}"
+  local routes="Publishing io.github.YawLabs/* needs 'mcp-publisher login github --token <classic PAT with the read:org scope>': set MCP_REGISTRY_TOKEN to a classic personal access token (ghp_) with read:org, owned by a YawLabs org Owner. The interactive 'mcp-publisher login github' cannot read org roles, and a gho_ token from 'gh auth token' is refused."
+  if [ -z "$MCP_REGISTRY_LOGIN_TOKEN" ]; then
+    fail "MCP_REGISTRY_TOKEN is unset. ${routes}"
+  fi
+  if ! registry_token_accepted "$MCP_REGISTRY_LOGIN_TOKEN"; then
+    local kind="an unrecognized"
+    # Only a short lowercase prefix is ever printed -- never the token itself.
+    [[ "$MCP_REGISTRY_LOGIN_TOKEN" =~ ^([a-z]{2,4}|github_pat)_ ]] && kind="a ${BASH_REMATCH[1]}_"
+    fail "MCP_REGISTRY_TOKEN is ${kind} token, not a classic PAT (ghp_). ${routes}"
+  fi
+}
+if [ -f server.json ]; then
+  resolve_registry_auth
+  info "MCP Registry: MCP_REGISTRY_TOKEN is a classic PAT"
 fi
 
 # The npm package name -- fixed for the life of a release, so it is read once,
@@ -679,8 +776,15 @@ else
   fi
 
   PUSH_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-  if [ "$PUSH_BRANCH" = "main" ]; then
+  # Re-read here, not carried over from assert_up_to_date_with_origin above:
+  # a resume whose tag and commit are already on origin pushes nothing -- with
+  # origin/main moved on past the release commit, `git push origin main` would
+  # be refused as a non-fast-forward.
+  if [ "$PUSH_BRANCH" = "main" ] && release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin/main; then
+    info "v${VERSION} and its commit are already on origin -- nothing to push"
+  elif [ "$PUSH_BRANCH" = "main" ]; then
     git push origin main --follow-tags
+    info "Pushed to origin"
   else
     # Reached only with TAILSCALE_MCP_RELEASE_ALLOW_NONMAIN=1 (assert_release_branch
     # above). `main --follow-tags` would push main unchanged and skip the tag,
@@ -691,8 +795,8 @@ else
       git push origin "$PUSH_BRANCH"
     fi
     git push origin "refs/tags/v${VERSION}"
+    info "Pushed to origin"
   fi
-  info "Pushed to origin"
 fi
 
 # True when npm itself serves this package at ${VERSION}: a 200 from the
@@ -1056,50 +1160,76 @@ else
   # tampered or swapped release asset fails the check instead of being trusted
   # because it came from the same place as its checksum. (Probed 2026-12-08:
   # the release has no GitHub artifact attestations -- `gh attestation verify`
-  # 404s -- so the embedded hash is the provenance check.) 1.8.9 is the newest
-  # version used for a release from this workstation; upstream was at 1.8.23.
+  # 404s -- so the embedded hash is the provenance check.) Pinned at 1.8.23
+  # on 2026-12-08: 1.8.9's interactive device-flow login hung during the
+  # v0.26.0 release, and 1.8.23's completed.
   #
-  # The binary is cached at a VERSIONED path, so bumping the pin downloads the
-  # new one instead of silently reusing whatever an older run cached.
+  # The binary is cached at a path naming the version AND the os/arch, so
+  # bumping the pin, or a fixed arch detection, downloads the right build
+  # instead of silently reusing whatever an older run cached. Beside it,
+  # <binary>.sha256 records the tarball hash it was verified against and the
+  # binary's own hash; a cached binary is reused only when that sidecar names
+  # the pinned tarball hash and the binary still hashes the same. A binary
+  # without a sidecar (hand-copied, or cached by an older script) is replaced
+  # by a fresh, verified download.
   # MCP_PUBLISHER overrides the path entirely (operator's own binary, no
   # download, no hash check -- but the version check below still runs).
-  MCP_PUBLISHER_VERSION=1.8.9
+  MCP_PUBLISHER_VERSION=1.8.23
   OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
   case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
-  ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+  ARCH=$(mcp_publisher_arch "$OS" "$(uname -m)" "${PROCESSOR_ARCHITEW6432:-}" "${PROCESSOR_ARCHITECTURE:-}" "${PROCESSOR_IDENTIFIER:-}")
   case "${OS}_${ARCH}" in
-    darwin_amd64)  MP_SHA256=f131bc753c293eb754cd183c2201013e0ed7f7a8ac0bd67dd2c4912f029029fd ;;
-    darwin_arm64)  MP_SHA256=4175f7281c42ef2f6666d086974aa01f3eecd68a067cfb8329f0a7e620db6e3a ;;
-    linux_amd64)   MP_SHA256=4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8 ;;
-    linux_arm64)   MP_SHA256=f4eb2e2f0a3d0693247efc117902ebcc651e1d1da973c85ed165db80a93e4fbb ;;
-    windows_amd64) MP_SHA256=6164c564bb7374c5afc9cef7a66e9e2bf951419b748a18c9143ceada6da41acd ;;
-    windows_arm64) MP_SHA256=6912f498dcb8ef49b3bebb9cffdb39f0b649f5999b5250aa8c5630666e60cb2d ;;
+    darwin_amd64)  MP_SHA256=6f322f40c026617fa52d12fc759a180cb39a1b5faa4f6952d214985cb5dbb734 ;;
+    darwin_arm64)  MP_SHA256=8de65360d7f6334132f71418459eed525932f57f664bfaf1b9923b9df35c3a00 ;;
+    linux_amd64)   MP_SHA256=d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c ;;
+    linux_arm64)   MP_SHA256=e51a5525015dafba9ec38a5a2efc624b9a224c0a5f6263332656b6e7ed53edf8 ;;
+    windows_amd64) MP_SHA256=69addf31645af2fb8f2ca488efb5176237441f4b18e36f4fd55f9520a8980bcc ;;
+    windows_arm64) MP_SHA256=fb9ca557dcdcf13936b50f1ad06049c728d26c0682d99ce1ffc186bdcb2bbdd6 ;;
     *) MP_SHA256="" ;;
   esac
-  MP="${MCP_PUBLISHER:-$HOME/.local/bin/mcp-publisher-v${MCP_PUBLISHER_VERSION}}"
-  if ! [ -x "$MP" ]; then
-    [ -n "${MCP_PUBLISHER:-}" ] && fail "MCP_PUBLISHER=$MP is not an executable file"
+  mp_sha256() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | awk '{print $1}'; }
+  if [ -n "${MCP_PUBLISHER:-}" ]; then
+    MP="$MCP_PUBLISHER"
+    [ -x "$MP" ] || fail "MCP_PUBLISHER=$MP is not an executable file"
+  else
     [ -n "$MP_SHA256" ] || fail "No pinned mcp-publisher checksum for ${OS}/${ARCH} -- set MCP_PUBLISHER to a binary you trust"
-    info "mcp-publisher v${MCP_PUBLISHER_VERSION} not found at $MP -- downloading"
-    mkdir -p "$(dirname "$MP")"
-    MP_TMP=$(mktemp -d)
-    # --fail: an HTTP error must fail here, not save the error page as a tarball.
-    curl -fsSL --retry 2 -o "$MP_TMP/mp.tar.gz" \
-      "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_${OS}_${ARCH}.tar.gz" \
-      || { rm -rf "$MP_TMP"; fail "Failed to download mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH})"; }
-    MP_GOT_SHA=$( (sha256sum "$MP_TMP/mp.tar.gz" 2>/dev/null || shasum -a 256 "$MP_TMP/mp.tar.gz") | awk '{print $1}')
-    if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then
+    MP="$HOME/.local/bin/mcp-publisher-v${MCP_PUBLISHER_VERSION}-${OS}_${ARCH}"
+    MP_SIDECAR="${MP}.sha256"
+    if [ -x "$MP" ]; then
+      if [ -f "$MP_SIDECAR" ] \
+        && [ "$(sed -n 's/^tarball=//p' "$MP_SIDECAR")" = "$MP_SHA256" ] \
+        && [ "$(sed -n 's/^binary=//p' "$MP_SIDECAR")" = "$(mp_sha256 "$MP")" ]; then
+        info "mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH}) cached at $MP, hash-verified"
+      else
+        warn "cached $MP has no matching ${MP_SIDECAR##*/} -- replacing it with a fresh, verified download"
+        rm -f "$MP" "$MP_SIDECAR"
+      fi
+    fi
+    if ! [ -x "$MP" ]; then
+      info "mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH}) not cached at $MP -- downloading"
+      mkdir -p "$(dirname "$MP")"
+      MP_TMP=$(mktemp -d)
+      # --fail: an HTTP error must fail here, not save the error page as a tarball.
+      curl -fsSL --retry 2 -o "$MP_TMP/mp.tar.gz" \
+        "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_${OS}_${ARCH}.tar.gz" \
+        || { rm -rf "$MP_TMP"; fail "Failed to download mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH})"; }
+      MP_GOT_SHA=$(mp_sha256 "$MP_TMP/mp.tar.gz")
+      if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then
+        rm -rf "$MP_TMP"
+        fail "mcp-publisher v${MCP_PUBLISHER_VERSION} tarball SHA-256 is ${MP_GOT_SHA:-unreadable}, expected ${MP_SHA256} -- refusing to install it"
+      fi
+      tar xzf "$MP_TMP/mp.tar.gz" -C "$MP_TMP" || { rm -rf "$MP_TMP"; fail "Failed to extract mcp-publisher tarball"; }
+      if [ -f "$MP_TMP/mcp-publisher.exe" ]; then
+        mv "$MP_TMP/mcp-publisher.exe" "$MP"
+      else
+        mv "$MP_TMP/mcp-publisher" "$MP"
+      fi
       rm -rf "$MP_TMP"
-      fail "mcp-publisher v${MCP_PUBLISHER_VERSION} tarball SHA-256 is ${MP_GOT_SHA:-unreadable}, expected ${MP_SHA256} -- refusing to install it"
+      chmod +x "$MP" 2>/dev/null || true
+      # Written only after the tarball hash matched, and last, so a run that
+      # dies mid-install leaves no sidecar and the next run re-downloads.
+      printf 'tarball=%s\nbinary=%s\n' "$MP_SHA256" "$(mp_sha256 "$MP")" > "$MP_SIDECAR"
     fi
-    tar xzf "$MP_TMP/mp.tar.gz" -C "$MP_TMP" || { rm -rf "$MP_TMP"; fail "Failed to extract mcp-publisher tarball"; }
-    if [ -f "$MP_TMP/mcp-publisher.exe" ]; then
-      mv "$MP_TMP/mcp-publisher.exe" "$MP"
-    else
-      mv "$MP_TMP/mcp-publisher" "$MP"
-    fi
-    rm -rf "$MP_TMP"
-    chmod +x "$MP" 2>/dev/null || true
   fi
   # Cached or fresh, the binary must run and report the pinned version: a
   # stale or hand-replaced file at the versioned path fails here rather than
@@ -1116,32 +1246,24 @@ else
       ;;
   esac
 
-  # This is the only auth path -- there is no OIDC branch here (the workflow
-  # that used one went away with 14ef069). Log in with a GitHub PAT via
-  # `login github -token <PAT>`. At login the registry reads the org roles
-  # this token can see, and grants io.github.YawLabs/* only to a YawLabs org
-  # Owner (read:org lets it read them; so do repo, user, write:org and
-  # admin:org). It enforces the grant only at publish: a token that cannot
-  # read the roles still logs in, and the publish gets a 403.
-  # Fall back to gh CLI's session token if MCP_REGISTRY_TOKEN is unset --
-  # gh auth login (admin:org or read:org scope) covers the namespace claim.
-  # Record where the token came from BEFORE the fallback fills it in: an
-  # operator-exported PAT is static and must win on every retry below (the
-  # same env-first rule this first capture applies), while only a gh-derived
-  # token is worth re-reading once it may have gone stale.
+  # This is the only auth path. At login the registry reads the org
+  # roles the GitHub token can see, and grants io.github.YawLabs/* only to a
+  # YawLabs org Owner (read:org lets a classic PAT read them; so do repo,
+  # user, write:org and admin:org). It enforces the grant only at publish: a
+  # token that cannot read the roles still logs in, and the publish gets a 403.
+  #
+  # MCP_REGISTRY_TOKEN is checked again here, at the step boundary, by the
+  # same resolve_registry_auth pre-flight ran: a classic PAT (ghp_) or a stop.
   # The token goes on the command line (-token) because that is the ONLY
-  # non-interactive input mcp-publisher has: `login github --help` (v1.8.9)
+  # non-interactive input mcp-publisher has: `login github --help` (v1.8.23)
   # lists just -token and -registry, it reads no token env var, and without
-  # -token it starts the interactive device flow. So the token is visible in
-  # the process list for the second the login runs; it is never echoed or
-  # logged here (the login's stdout goes to /dev/null).
-  if [ -n "${MCP_REGISTRY_TOKEN:-}" ]; then MCP_REGISTRY_TOKEN_FROM_ENV=true; else MCP_REGISTRY_TOKEN_FROM_ENV=false; fi
-  : "${MCP_REGISTRY_TOKEN:=$(gh auth token 2>/dev/null || true)}"
-  if [ -z "${MCP_REGISTRY_TOKEN:-}" ]; then
-    fail "MCP_REGISTRY_TOKEN unset -- set it to a GitHub PAT with read:org for YawLabs (or run '$MP login github' once interactively to cache the session)."
-  fi
-  mcp_bounded "$MP" login github -token "$MCP_REGISTRY_TOKEN" >/dev/null \
-    || mcp_login_fail "mcp-publisher login failed -- its output is above. A 401 there is the registry refusing the token exchange: most often MCP_REGISTRY_TOKEN, or the gh CLI token it fell back to, is invalid or expired, though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
+  # -token it starts the interactive device flow (whose session cannot publish
+  # an org namespace). So the token is visible in the process list for the
+  # second the login runs; it is never echoed or logged here (the login's
+  # stdout goes to /dev/null).
+  resolve_registry_auth
+  mcp_bounded "$MP" login github -token "$MCP_REGISTRY_LOGIN_TOKEN" >/dev/null \
+    || mcp_login_fail "mcp-publisher login failed -- its output is above. A 401 there is the registry refusing the token exchange: MCP_REGISTRY_TOKEN is invalid, expired or revoked, though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
   # Up to four attempts, 30 s, 60 s, then 90 s apart, and ONLY for the
   # shape waiting cures. The npm gate above reads npm from THIS machine's
   # CDN edge, so it can go green while the MCP Registry's own read still
@@ -1249,22 +1371,13 @@ else
       warn "MCP Registry cannot see ${PKG_NAME}@${VERSION} on npm yet -- waiting ${MCP_WAIT}s, then attempt $((MCP_ATTEMPT + 1)) of ${MCP_MAX_ATTEMPTS}"
     fi
     sleep "$MCP_WAIT"
-    # A fresh registry token before every retry: tokens last 5 minutes, and an
-    # attempt that meets a timing-out gateway spends the gateway's own timeout
-    # before its 504 arrives, so the waits plus four slow attempts can outlast
-    # the token the login above issued -- and an expired token is a 401 that
-    # fails the step. Re-derive it here rather than reusing the capture from
-    # the top of this step: by now even a token fetched there is minutes old,
-    # so logging in again with it would refresh nothing. An operator-supplied
-    # PAT (the env-var path recorded above) is static and keeps winning; only
-    # the gh-derived one is re-read.
-    if [ "$MCP_REGISTRY_TOKEN_FROM_ENV" != "true" ]; then
-      MCP_REGISTRY_TOKEN=$(gh auth token 2>/dev/null || true)
-      if [ -z "$MCP_REGISTRY_TOKEN" ]; then
-        warn "could not re-derive a registry token from 'gh auth token' -- retrying with the token from the top of this step"
-      fi
-    fi
-    mcp_bounded "$MP" login github -token "${MCP_REGISTRY_TOKEN:-}" >/dev/null \
+    # A fresh registry session before every retry: sessions last 5 minutes,
+    # and an attempt that meets a timing-out gateway spends the gateway's own
+    # timeout before its 504 arrives, so the waits plus four slow attempts can
+    # outlast the session the login above issued -- and an expired session is
+    # a 401 that fails the step. The PAT itself is static, so logging in with
+    # it again is what refreshes the session.
+    mcp_bounded "$MP" login github -token "$MCP_REGISTRY_LOGIN_TOKEN" >/dev/null \
       || warn "mcp-publisher login refresh failed -- the next attempt may be refused as unauthorized"
     MCP_ATTEMPT=$((MCP_ATTEMPT + 1))
   done
@@ -1274,12 +1387,18 @@ else
   # and is refused here with a 403.
   MCP_REFUSED_NAMESPACE=false
   if grep -q 'server returned status 403' "$MCP_PUBLISH_LOG"; then MCP_REFUSED_NAMESPACE=true; fi
+  # A 401 on publish is an expired or rejected registry session.
+  MCP_UNAUTHORIZED=false
+  if grep -qE 'status:? *401([^0-9]|$)' "$MCP_PUBLISH_LOG"; then MCP_UNAUTHORIZED=true; fi
   rm -f "$MCP_PUBLISH_LOG"
   if [ "$MCP_DONE" = "true" ]; then
     info "Published to MCP Registry"
   else
+    if [ "$MCP_UNAUTHORIZED" = true ]; then
+      warn "A 401 on publish: the registry session from the login above expired or was refused -- re-run the script to log in again."
+    fi
     if [ "$MCP_REFUSED_NAMESPACE" = true ]; then
-      warn "A 403 on publish is the registry refusing the io.github.YawLabs namespace. It grants that namespace only to a YawLabs org Owner whose token can read org roles: a classic PAT with the repo, user, read:org, write:org or admin:org scope, or a fine-grained PAT with read access to the organization's Members. The membership does not have to be public, whatever the registry's own message says."
+      warn "A 403 on publish is the registry refusing the io.github.YawLabs namespace. It grants that namespace only to a YawLabs org Owner whose token can read org roles: a classic PAT (ghp_) with the read:org scope (repo, user, write:org or admin:org also work). The interactive 'mcp-publisher login github' session cannot read org roles at all. The membership does not have to be public, whatever the registry's own message says."
     fi
     fail "mcp-publisher publish failed -- npm + GitHub release succeeded, but the MCP Registry did not. Retry the step (re-run the script) once the cause is identified."
   fi

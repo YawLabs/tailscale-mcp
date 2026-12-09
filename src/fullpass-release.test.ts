@@ -240,7 +240,7 @@ describe("release.sh full-pass fixes", () => {
     // `git push origin main --follow-tags` from another branch pushed main
     // unchanged and skipped the tag (not reachable from main), while npm and
     // the GitHub release went ahead.
-    const mainPush = /if \[ "\$PUSH_BRANCH" = "main" \]; then\n {4}git push origin main --follow-tags\n {2}else/;
+    const mainPush = /elif \[ "\$PUSH_BRANCH" = "main" \]; then\n {4}git push origin main --follow-tags\n/;
     assert.match(releaseSh, mainPush);
     assert.match(releaseSh, /git push origin "\$PUSH_BRANCH"/);
     assert.match(releaseSh, /git push origin "refs\/tags\/v\$\{VERSION\}"/);
@@ -310,6 +310,74 @@ describe("release.sh full-pass fixes", () => {
     assert.match(releaseSh, /if \[ "\$MP_GOT_SHA" != "\$MP_SHA256" \]; then/);
     // A cached binary is version-checked too, not only a fresh download.
     assert.match(releaseSh, /\*"mcp-publisher \$\{MCP_PUBLISHER_VERSION\} "\*\) ;;/);
+  });
+
+  it("a cached mcp-publisher is reused only with a sidecar naming the pinned hash, at an os/arch path", () => {
+    // The cache used to be trusted on its version banner alone, and its path
+    // named no arch, so an amd64 build cached on an ARM64 host stayed in use.
+    assert.match(
+      releaseSh,
+      /MP="\$HOME\/\.local\/bin\/mcp-publisher-v\$\{MCP_PUBLISHER_VERSION\}-\$\{OS\}_\$\{ARCH\}"/,
+    );
+    assert.match(releaseSh, /MP_SIDECAR="\$\{MP\}\.sha256"/);
+    assert.match(releaseSh, /\[ "\$\(sed -n 's\/\^tarball=\/\/p' "\$MP_SIDECAR"\)" = "\$MP_SHA256" \]/);
+    assert.match(releaseSh, /\[ "\$\(sed -n 's\/\^binary=\/\/p' "\$MP_SIDECAR"\)" = "\$\(mp_sha256 "\$MP"\)" \]/);
+    assert.match(
+      releaseSh,
+      /printf 'tarball=%s\\nbinary=%s\\n' "\$MP_SHA256" "\$\(mp_sha256 "\$MP"\)" > "\$MP_SIDECAR"/,
+    );
+    // The sidecar is written only after the tarball hash check.
+    assert.ok(
+      releaseSh.indexOf('if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then') < releaseSh.indexOf('> "$MP_SIDECAR"'),
+      "the sidecar is written before the hash check",
+    );
+    // Windows arch comes from the environment: x64 Git Bash on ARM64 says x86_64.
+    assert.doesNotMatch(releaseSh, /^ {2}ARCH=\$\(uname -m/m);
+    assert.match(releaseSh, /ARCH=\$\(mcp_publisher_arch "\$OS" "\$\(uname -m\)" "\$\{PROCESSOR_ARCHITEW6432:-\}"/);
+  });
+
+  it("the MCP Registry token must be a classic PAT, checked in pre-flight and again at step 7", () => {
+    // v0.26.0: `gh auth token` gave a gho_ token, the registry answered 401
+    // "This type of token is not accepted" -- after npm and the GitHub release.
+    // The interactive device-flow login cannot publish an org namespace (403),
+    // so a classic PAT in MCP_REGISTRY_TOKEN is the one supported route.
+    const preflight = releaseSh.indexOf("if [ -f server.json ]; then\n  resolve_registry_auth\n");
+    assert.ok(preflight >= 0, "pre-flight no longer resolves the registry credential");
+    assert.ok(releaseSh.indexOf("resolve_registry_auth() {") < preflight, "called before it is defined");
+    assert.ok(preflight < releaseSh.indexOf('step 1 "Lint"'), "resolved after step 1");
+    assert.match(releaseSh, /if ! registry_token_accepted "\$MCP_REGISTRY_LOGIN_TOKEN"; then/);
+    assert.match(releaseSh, /^ {4}ghp_\*\) return 0 ;;$/m);
+    // Re-resolved at step 7 (house rule: re-read at each step boundary).
+    const step7 = releaseSh.indexOf('step 7 "Publish to MCP Registry"');
+    assert.ok(releaseSh.indexOf("\n  resolve_registry_auth\n", step7) > step7, "step 7 does not re-resolve");
+    // No gh-token fallback and no cached-login path: both yield a refused credential.
+    assert.doesNotMatch(releaseSh, /=\$\(gh auth token/);
+    assert.doesNotMatch(releaseSh, /MCP_REGISTRY_USE_CACHED_LOGIN/);
+    assert.doesNotMatch(releaseSh, /MCP_REGISTRY_TOKEN:=/);
+    assert.doesNotMatch(releaseSh, /^\s*MCP_REGISTRY_TOKEN=/m);
+    // Every login, first and on retry, uses the checked token.
+    const logins = [...releaseSh.matchAll(/"\$MP" login github[^\n]*/g)].map((m) => m[0]);
+    assert.equal(logins.length, 2);
+    for (const login of logins) assert.match(login, /login github -token "\$MCP_REGISTRY_LOGIN_TOKEN"/);
+  });
+
+  it("a resume whose tag is already on origin at HEAD needs only origin/main to contain HEAD, and skips the push", () => {
+    // origin/main moving past the release commit made the old check fail, and
+    // pulling moved HEAD off the tag, so the resume could not run at all.
+    const fn = releaseSh.slice(releaseSh.indexOf("assert_up_to_date_with_origin() {"));
+    const body = fn.slice(0, fn.indexOf("\n}\n"));
+    assert.match(
+      body,
+      /if release_tag_pushed_at_head; then\n {4}if ! git merge-base --is-ancestor HEAD origin\/main; then/,
+    );
+    assert.ok(
+      body.indexOf("release_tag_pushed_at_head") < body.indexOf("git merge-base --is-ancestor origin/main HEAD"),
+    );
+    assert.match(releaseSh, /git ls-remote --tags origin "refs\/tags\/v\$\{VERSION\}"/);
+    assert.match(
+      releaseSh,
+      /if \[ "\$PUSH_BRANCH" = "main" \] && release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin\/main; then\n {4}info "[^"]*nothing to push"/,
+    );
   });
 
   it("server.json sync compares both version fields and writes through mktemp", () => {
