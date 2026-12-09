@@ -112,6 +112,16 @@ export type Tool = {
  * never returns the credential again, so even a caller who re-creates the
  * object cannot restore the value consumers were using.
  *
+ * Two non-delete writes fail the criterion for the same reason:
+ * - `rotate_webhook_secret` invalidates the old secret on the spot, and the
+ *   API never returns it again, so every receiver verifying with it breaks
+ *   until it is handed the new one -- there is no rotating back.
+ * - `set_log_stream_config` overwrites the stream destination and its
+ *   credentials. It is a replace-all write with a `get_*` counterpart, but
+ *   the old credentials are gone once it succeeds (see its annotation in
+ *   log-streaming.ts), so reading before writing does not capture enough to
+ *   put the old destination back -- unlike the setters excluded above.
+ *
  * Alphabetised so an omission is easy to spot, and pinned by a name-literal
  * test rather than derived from annotations -- deriving it would make the test
  * agree with whatever the annotations happen to say, which is the bug the test
@@ -126,6 +136,8 @@ export const FORCED_APPROVAL_TOOLS: readonly string[] = [
   "tailscale_delete_tailnet",
   "tailscale_delete_user",
   "tailscale_delete_webhook",
+  "tailscale_rotate_webhook_secret",
+  "tailscale_set_log_stream_config",
   "tailscale_update_acl",
 ];
 

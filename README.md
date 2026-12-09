@@ -303,7 +303,7 @@ The startup banner shows what applied:
 }
 ```
 
-Nine tools are then advertised with `_meta["anthropic/requiresUserInteraction"]`, which forces a confirmation prompt even when an allow-rule would otherwise auto-approve the call:
+Eleven tools are then advertised with `_meta["anthropic/requiresUserInteraction"]`, which forces a confirmation prompt even when an allow-rule would otherwise auto-approve the call:
 
 | Tool | Why it's on the list |
 |---|---|
@@ -316,8 +316,10 @@ Nine tools are then advertised with `_meta["anthropic/requiresUserInteraction"]`
 | `tailscale_delete_webhook` | Same |
 | `tailscale_delete_log_stream_config` | Same |
 | `tailscale_delete_posture_integration` | Same |
+| `tailscale_rotate_webhook_secret` | The old secret is invalidated at once and never returned again; receivers reject deliveries until updated |
+| `tailscale_set_log_stream_config` | Overwrites the stream destination; its previous credentials are unrecoverable |
 
-The line drawn is **"this server cannot undo it with information you still hold"**, which is narrower than the 27 tools annotated `destructiveHint: true`. `tailscale_suspend_user` is deliberately *excluded* — `tailscale_restore_user` reverses it. So are `tailscale_deauthorize_device` (reversed by `tailscale_authorize_device`) and the replace-all setters, which all have a `get_*` counterpart you can read before writing.
+The line drawn is **"this server cannot undo it with information you still hold"**, which is narrower than the 27 tools annotated `destructiveHint: true`. `tailscale_suspend_user` is deliberately *excluded* — `tailscale_restore_user` reverses it. So are `tailscale_deauthorize_device` (reversed by `tailscale_authorize_device`) and the replace-all setters, which all have a `get_*` counterpart you can read before writing — except `tailscale_set_log_stream_config`, whose previous destination credentials are gone once it succeeds, which is why it is on the list.
 
 **Opt-in on purpose, and read this before turning it on.** In a client mode that never prompts (an unattended agent, a CI run), the flag causes those calls to be **denied** rather than run. That is the right default when a human is at the keyboard and the wrong one when nobody is, so it stays off unless you set it.
 

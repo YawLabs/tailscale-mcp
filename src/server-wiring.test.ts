@@ -922,6 +922,8 @@ describe("forced-approval and large-result tool sets", () => {
         "tailscale_delete_tailnet",
         "tailscale_delete_user",
         "tailscale_delete_webhook",
+        "tailscale_rotate_webhook_secret",
+        "tailscale_set_log_stream_config",
         "tailscale_update_acl",
       ],
       "the forced-approval set changed -- removing an entry is a breaking change for operators relying on the prompt",
