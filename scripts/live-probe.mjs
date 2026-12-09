@@ -490,7 +490,9 @@ function dryRunPlan(plan, ctx, log) {
     if (step.requires?.targetKind) tags.push(`target ${step.requires.targetKind} only`);
     if (step.requires?.flag) tags.push(`needs --${step.requires.flag}`);
     if (step.credentialTarget) tags.push(`credential ${step.credentialTarget}`);
-    if (step.abortUnlessStatus !== undefined) tags.push(`anything but ${step.abortUnlessStatus} ends the plan`);
+    if (step.abortUnlessStatus !== undefined) {
+      tags.push(`anything but ${allowedPrecheckStatuses(step).join("/")} ends the plan`);
+    }
     log(`    [${String(step.n).padStart(2, " ")}]${tags.length > 0 ? ` (${tags.join("; ")})` : ""}`);
     for (const line of describePlannedStep(step, { tailnetId: ctx.tailnetId ?? "{T}", indent: "      " })) log(line);
     if (step.expect) log(`        expect:  ${step.expect}`);
@@ -861,9 +863,17 @@ async function runSweep(plan, step, ctx, log) {
   // review never listed. Those stay for `cleanup --execute`, which is the
   // command that replays a journal across runs. An undo with no runId (written
   // before runs were stamped) is never this run's.
-  const pending = journalWork(ctx.state.journal).replayable.filter(
-    (entry) => entry.probeId === plan.probeId && entry.runId != null && entry.runId === ctx.runId,
-  );
+  const mine = journalWork(ctx.state.journal).replayable.filter((entry) => entry.probeId === plan.probeId);
+  const pending = mine.filter((entry) => entry.runId != null && entry.runId === ctx.runId);
+  // Skipped, not forgotten: say how many an earlier run left open, so a sweep
+  // that sends nothing does not read as a clean journal.
+  const earlier = mine.length - pending.length;
+  if (earlier > 0) {
+    log(
+      `    [${step.n}] SWEEP -- ${earlier} open undo(s) for ${plan.probeId} from an earlier run are left alone; ` +
+        "replay them with `cleanup --execute`",
+    );
+  }
   if (pending.length === 0) {
     log(`    [${step.n}] SWEEP -- nothing was created by this probe in this run, so there is nothing to undo`);
     return { swept: 0 };
@@ -910,6 +920,15 @@ async function runSweep(plan, step, ctx, log) {
 function clearRegisteredId(step, ctx) {
   // Set to undefined rather than deleted: resolvePath treats the two alike.
   if (step.registers === "id" && ctx.ids) ctx.ids[step.idKey ?? "id"] = undefined;
+}
+
+/**
+ * The statuses a precheck may answer without ending the plan. `abortUnlessStatus`
+ * is one status (P6: only a 404) or a list (P10: any answer that proves the PUT
+ * did not create anything -- a 404, 405 or 400 -- may go on).
+ */
+function allowedPrecheckStatuses(step) {
+  return Array.isArray(step.abortUnlessStatus) ? step.abortUnlessStatus : [step.abortUnlessStatus];
 }
 
 /** A step that undoes the plan's own work: its cleanup arm, or a journal sweep. */
@@ -1251,13 +1270,17 @@ export async function executeStep(plan, step, ctx, log) {
   // existing service") is enforced here, after its own fixture is written so
   // the answer that stopped the plan is on disk. Marked skipCleanup, because
   // nothing has been created yet and a cleanup step could only touch the
-  // pre-existing object the precheck found.
-  if (step.abortUnlessStatus !== undefined && envelope?.status !== step.abortUnlessStatus) {
+  // pre-existing object the precheck found. A precheck that may itself have
+  // created something (P10's PUT to an absent id, answered 2xx) declares an
+  // `undo`, which journalStepUndo above has already put on disk for
+  // `cleanup --execute`.
+  if (step.abortUnlessStatus !== undefined && !allowedPrecheckStatuses(step).includes(envelope?.status)) {
     const refusal = new ProbeRefusal(
       "precheck-abort",
-      `${plan.probeId} step ${step.n} is a precheck that must answer ${step.abortUnlessStatus}, and it answered ` +
-        `${envelope?.status ?? "nothing"}. Stopping the whole plan, cleanup steps included: nothing has been ` +
-        "created, and every later step would touch an object this run did not make.",
+      `${plan.probeId} step ${step.n} is a precheck that must answer ${allowedPrecheckStatuses(step).join(" or ")}, ` +
+        `and it answered ${envelope?.status ?? "nothing"}. Stopping the whole plan, cleanup steps included: ` +
+        "every later step would touch an object this run did not make" +
+        (step.undo ? "; anything the precheck itself made is journalled for `cleanup --execute`." : "."),
     );
     refusal.skipCleanup = true;
     throw refusal;

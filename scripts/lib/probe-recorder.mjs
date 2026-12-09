@@ -297,11 +297,14 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
  * values no pattern can recognise -- the P7 webhook sinks (TS_PROBE_SINK_A/_B),
  * which are URLs and passed through every rule below verbatim. They are
  * replaced FIRST, before the email and ts.net rules can rewrite part of a URL
- * and leave the rest unmatchable.
+ * and leave the rest unmatchable, and longest first among themselves.
  */
 export function scrubString(value, { tailnetId, forbidden = [], literals = [], idMap = new Map() } = {}) {
   let out = String(value);
-  for (const [literal, placeholder] of literals) {
+  // Longest first: a literal that is a prefix of another (sinkA of sinkB)
+  // would otherwise eat the front of the longer one and record "{sinkA}2".
+  const ordered = [...literals].sort(([a], [b]) => String(b ?? "").length - String(a ?? "").length);
+  for (const [literal, placeholder] of ordered) {
     if (literal) out = replaceAllLiteral(out, literal, placeholder);
   }
   out = out.replace(BEARER_RE, (_m, scheme) => `${scheme} <redacted:credential>`);

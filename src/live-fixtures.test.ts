@@ -3567,7 +3567,7 @@ describe("cleanup journal and step execution", () => {
     const plan = findPlan("P10-C9-oauth-app-casing");
     const steps = plan.steps({});
     const byN = (n: number) => steps.find((step: { n: number }) => step.n === n);
-    assert.equal(byN(1).abortUnlessStatus, 404, "the precheck must stop the plan on anything but a 404");
+    assert.deepEqual(byN(1).abortUnlessStatus, [404, 405, 400], "the precheck goes on only on a no-create answer");
     assert.equal(byN(5).idKey, "B");
     assert.equal(byN(8).optional, undefined, "PR34 needs step 8's answer, so it is not opt-in");
     assert.ok(
@@ -3590,6 +3590,96 @@ describe("cleanup journal and step execution", () => {
       "PUT /tailnet/probe-1/oauth-apps/app-B",
       "GET /tailnet/probe-1/oauth-apps/app-B",
     ]);
+  });
+
+  it("P10's precheck goes on after a 405 or 400 and aborts on a 2xx, 403 or transport failure", async () => {
+    const { runPlanSteps } = await loadHarness("scripts/live-probe.mjs");
+    const { findPlan } = await loadHarness("scripts/lib/probe-plans/index.mjs");
+    const plan = findPlan("P10-C9-oauth-app-casing");
+    const steps = plan.steps({});
+    // Step 2 runs the pinned tool; a plain GET stands in for it here.
+    const observe = { n: 2, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps", body: null };
+    const pick = [steps.find((step: { n: number }) => step.n === 1), observe];
+    const precheckStatus = async (status: number) => {
+      const made = makeCtx((method) =>
+        method === "PUT"
+          ? { ok: status >= 200 && status < 300, status, data: {} }
+          : { ok: true, status: 200, data: {} },
+      );
+      let code: string | null = null;
+      try {
+        await runPlanSteps(plan, pick, made.ctx, made.log);
+      } catch (err) {
+        code = (err as { code?: string }).code ?? "thrown";
+      }
+      return { code, calls: made.calls };
+    };
+    for (const status of [404, 405, 400]) {
+      const { code, calls } = await precheckStatus(status);
+      assert.equal(code, null, `a ${status} precheck aborted the plan`);
+      assert.deepEqual(calls.at(-1), "GET /tailnet/probe-1/oauth-apps", `a ${status} precheck skipped step 2`);
+    }
+    for (const status of [200, 201, 403, 0]) {
+      const { code, calls } = await precheckStatus(status);
+      assert.equal(code, "precheck-abort", `a ${status} precheck did not abort`);
+      assert.equal(calls.length, 1, `a ${status} precheck let a later step run`);
+    }
+  });
+
+  it("P10's precheck journals a DELETE undo before an upsert aborts the plan", async () => {
+    const { runPlanSteps, journalWork } = await loadHarness("scripts/live-probe.mjs");
+    const { findPlan } = await loadHarness("scripts/lib/probe-plans/index.mjs");
+    const plan = findPlan("P10-C9-oauth-app-casing");
+    const precheck = plan.steps({}).find((step: { n: number }) => step.n === 1);
+    assert.deepEqual(precheck.undo, {
+      method: "DELETE",
+      path: "/tailnet/{T}/oauth-apps/yaw-probe-does-not-exist",
+    });
+    // The guard allowlist must let `cleanup --execute` replay it.
+    const undoPath = "/tailnet/probe-1/oauth-apps/yaw-probe-does-not-exist";
+    assert.ok(
+      plan.allowedRequests.some(
+        (entry: { method: string; pattern: RegExp }) => entry.method === "DELETE" && entry.pattern.test(undoPath),
+      ),
+      "P10's allowlist does not permit the precheck's DELETE undo",
+    );
+    const { ctx, log } = makeCtx(() => ({ ok: true, status: 200, data: { name: "yaw-probe-c9-precheck" } }));
+    Object.assign(ctx, { runId: "run-1" });
+    await assert.rejects(() => runPlanSteps(plan, [precheck], ctx, log), { code: "precheck-abort" });
+    const { replayable } = journalWork(ctx.state.journal);
+    assert.equal(replayable.length, 1, "the upserted app was left with no undo");
+    assert.equal(replayable[0].undo.method, "DELETE");
+    assert.equal(replayable[0].undo.path, undoPath);
+  });
+
+  it("a journal sweep names the undos an earlier run left open and points at cleanup --execute", async () => {
+    const { executeStep } = await loadHarness("scripts/live-probe.mjs");
+    const { ctx, calls, lines, log } = makeCtx(() => ({ ok: true, status: 200 }));
+    Object.assign(ctx, { runId: "run-2" });
+    const earlier = (runId: string | undefined, id: string) => ({
+      kind: "undo",
+      probeId: "P8-C5-key-put",
+      ...(runId === undefined ? {} : { runId }),
+      step: 1,
+      at: "2026-01-01T00:00:00.000Z",
+      done: false,
+      needsManualSweep: false,
+      undo: { id, method: "DELETE", path: `/tailnet/probe-1/keys/${id}`, body: null },
+    });
+    ctx.state.journal.push(earlier("run-1", "a"), earlier(undefined, "b"), {
+      ...earlier("run-1", "c"),
+      probeId: "P10-C9-oauth-app-casing",
+    });
+    await executeStep(
+      { probeId: "P8-C5-key-put", cleanup: "sweep" },
+      { n: 17, arm: "cleanup", method: "DELETE", path: "/tailnet/{T}/keys/{id}", sweep: "journal" },
+      ctx,
+      log,
+    );
+    assert.deepEqual(calls, []);
+    const text = lines.join("\n");
+    assert.match(text, /2 open undo\(s\) for P8-C5-key-put from an earlier run .*`cleanup --execute`/);
+    assert.match(text, /nothing was created by this probe in this run/);
   });
 
   it("P8's federated arm trusts a subject under an org we control, and only on an attested target", async () => {
@@ -3676,6 +3766,16 @@ describe("recorder output against the fixture gate", () => {
     const { createRecorder, scrubString } = await loadHarness("scripts/lib/probe-recorder.mjs");
     const sink = "https://hooks.example.org/yaw-probe/a";
     assert.equal(scrubString(`POST ${sink} now`, { literals: [[sink, "{sinkA}"]] }), "POST {sinkA} now");
+    // sinkA a prefix of sinkB: listed first, it used to eat the front of sinkB.
+    assert.equal(
+      scrubString(`${sink} and ${sink}2`, {
+        literals: [
+          [sink, "{sinkA}"],
+          [`${sink}2`, "{sinkB}"],
+        ],
+      }),
+      "{sinkA} and {sinkB}",
+    );
     const original = globalThis.fetch;
     try {
       globalThis.fetch = (async () =>
