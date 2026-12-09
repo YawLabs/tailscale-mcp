@@ -18,7 +18,7 @@
  *                             stays in so adding one on another range is caught.
  *                             Read it with `npm view @yawlabs/mcp@<min> dependencies`.
  *
- * DRIFT (offline, exit 1). Two things go wrong when the floor is bumped by hand:
+ * DRIFT (offline, exit 1). Three things go wrong when the floor is bumped by hand:
  *   (a) the @yawlabs/mcp-compliance devDependency is left on the old range, so the
  *       release is graded by a different compliance line than yaw-mcp grades with;
  *   (b) a "Yaw MCP X.Y.Z or newer" claim in README.md or CLAUDE.md is left naming

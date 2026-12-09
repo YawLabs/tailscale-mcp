@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, before, describe, it } from "node:test";
+import { before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// The release-asset scripts under scripts/: stage-release-asset.mjs and
-// update-manifests.mjs. The compiled test lives in dist/, so the repo root is
-// one level up.
+// scripts/stage-release-asset.mjs. (update-manifests.mjs has its own file,
+// src/update-manifests.test.ts, which holds all of its cases.) The compiled
+// test lives in dist/, so the repo root is one level up.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 type StageModule = {
@@ -18,24 +16,19 @@ type StageModule = {
     target: string;
     exists?: (p: string) => boolean;
   }) => string | null;
-};
-type ManifestModule = {
-  formulaDesc: (description: unknown) => string;
-  main: (opts: {
-    argv: string[];
-    fetchHashes: (ctx: { tag: string; repoSlug: string; cmd: string }) => Record<string, string>;
-    git?: (dir: string, ...args: string[]) => void;
-  }) => { scoopPath: string; formulaPath: string };
+  KNOWN_TARGETS: string[];
+  STAMP: string;
+  validateTarget: (target: string, hostTarget: string) => string | null;
+  staleEntries: (o: { entries: string[]; stampVersion: string | null; version: string }) => string[];
+  versionFromOutput: (text: string) => string | null;
 };
 
 let stage: StageModule;
-let manifests: ManifestModule;
 
 before(async () => {
-  // Computed specifiers keep tsc from resolving the untyped .mjs files; both
-  // guard their side effects behind an invoked-directly check.
+  // A computed specifier keeps tsc from resolving the untyped .mjs; the script
+  // guards its side effects behind an invoked-directly check.
   stage = (await import(pathToFileURL(join(repoRoot, "scripts", "stage-release-asset.mjs")).href)) as StageModule;
-  manifests = (await import(pathToFileURL(join(repoRoot, "scripts", "update-manifests.mjs")).href)) as ManifestModule;
 });
 
 describe("stage-release-asset finds what the build script wrote", () => {
@@ -63,92 +56,34 @@ describe("stage-release-asset finds what the build script wrote", () => {
   });
 });
 
-describe("update-manifests Homebrew desc", () => {
-  it("fits brew audit: at most 80 characters, no trailing full stop", () => {
-    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf-8")) as { description: string };
-    const desc = manifests.formulaDesc(pkg.description);
-    assert.ok(desc.length > 0 && desc.length <= 80, `desc is ${desc.length} chars: ${desc}`);
-    assert.ok(!desc.endsWith("."), desc);
+describe("stage-release-asset refuses what it must not stage", () => {
+  it("accepts the manifest targets and the host's own, and refuses anything that could leave dist-release/", () => {
+    for (const target of stage.KNOWN_TARGETS) assert.equal(stage.validateTarget(target, "win32-arm64"), null, target);
+    // A native build for a host outside the manifest list is still stageable.
+    assert.equal(stage.validateTarget("linux-arm64", "linux-arm64"), null);
+    for (const bad of ["linux-arm64", "../x", "..", "win32-x64/../..", "linux-x64/evil", ""]) {
+      assert.match(String(stage.validateTarget(bad, "win32-arm64")), /unknown target/, bad);
+    }
+    // The host target itself must still be shaped <platform>-<arch>.
+    assert.match(String(stage.validateTarget("../x", "../x")), /unknown target/);
   });
 
-  it("keeps a short description whole and cuts a long one at a word", () => {
-    assert.equal(manifests.formulaDesc("Short summary."), "Short summary");
-    const long = `${"word ".repeat(30)}end.`;
-    const cut = manifests.formulaDesc(long);
-    assert.ok(cut.length <= 80);
-    assert.ok(cut.endsWith("word"), cut);
-  });
-});
-
-describe("update-manifests --push and the manifest checkouts", () => {
-  const saved = { ...process.env };
-  afterEach(() => {
-    for (const key of ["YAW_SCOOP_DIR", "YAW_HOMEBREW_DIR", "HOME", "USERPROFILE"]) {
-      if (saved[key] === undefined) delete process.env[key];
-      else process.env[key] = saved[key];
-    }
+  it("clears dist-release/ staged for another or an unrecorded version, and keeps a same-version stage", () => {
+    const entries = ["tailscale-mcp-win32-arm64.exe", "tailscale-mcp-win32-arm64.exe.sha256", stage.STAMP];
+    // The stale Jun-11 shape: assets with no stamp at all.
+    assert.deepEqual(stage.staleEntries({ entries: entries.slice(0, 2), stampVersion: null, version: "0.26.0" }), [
+      "tailscale-mcp-win32-arm64.exe",
+      "tailscale-mcp-win32-arm64.exe.sha256",
+    ]);
+    assert.deepEqual(stage.staleEntries({ entries, stampVersion: "0.25.1", version: "0.26.0" }), entries.slice(0, 2));
+    // Staging a second target for the same version accumulates.
+    assert.deepEqual(stage.staleEntries({ entries, stampVersion: "0.26.0", version: "0.26.0" }), []);
   });
 
-  function stubHashes({ cmd }: { cmd: string }): Record<string, string> {
-    const hashes: Record<string, string> = {};
-    for (const suffix of ["win32-x64.exe", "win32-arm64.exe", "darwin-arm64", "darwin-x64", "linux-x64"]) {
-      hashes[`${cmd}-${suffix}`] = "f".repeat(64);
-    }
-    return hashes;
-  }
-
-  it("pulls each checkout BEFORE rewriting its tracked manifest", () => {
-    const out = mkdtempSync(join(tmpdir(), "tailscale-mcp-push-"));
-    const log = console.log;
-    console.log = () => {};
-    try {
-      const calls: string[] = [];
-      const { scoopPath, formulaPath } = manifests.main({
-        argv: ["node", "x", "--scoop-dir", join(out, "scoop"), "--homebrew-dir", join(out, "brew"), "--push"],
-        fetchHashes: stubHashes,
-        git: (dir, ...args) => {
-          // Record whether the repo's manifest already existed when git ran: a
-          // pull --rebase over a rewritten tracked file is what git refuses.
-          const repo = dir.endsWith("scoop") ? "scoop" : "brew";
-          const file =
-            repo === "scoop"
-              ? join(out, "scoop", "bucket", "tailscale-mcp.json")
-              : join(out, "brew", "Formula", "tailscale-mcp.rb");
-          calls.push(`${repo} ${args[0]} ${existsSync(file) ? "written" : "absent"}`);
-        },
-      });
-      assert.ok(existsSync(scoopPath) && existsSync(formulaPath));
-      assert.deepEqual(calls, [
-        "scoop pull absent",
-        "brew pull absent",
-        "scoop add written",
-        "scoop commit written",
-        "scoop push written",
-        "brew add written",
-        "brew commit written",
-        "brew push written",
-      ]);
-    } finally {
-      console.log = log;
-      rmSync(out, { recursive: true, force: true });
-    }
-  });
-
-  it("treats an empty YAW_SCOOP_DIR / YAW_HOMEBREW_DIR as unset instead of writing into the cwd", () => {
-    const home = mkdtempSync(join(tmpdir(), "tailscale-mcp-home-"));
-    const log = console.log;
-    console.log = () => {};
-    try {
-      process.env.HOME = home;
-      process.env.USERPROFILE = home;
-      process.env.YAW_SCOOP_DIR = "";
-      process.env.YAW_HOMEBREW_DIR = "";
-      const { scoopPath, formulaPath } = manifests.main({ argv: ["node", "x"], fetchHashes: stubHashes });
-      assert.ok(scoopPath.startsWith(join(home, "yaw", "scoop-yaw")), scoopPath);
-      assert.ok(formulaPath.startsWith(join(home, "yaw", "homebrew-yaw")), formulaPath);
-    } finally {
-      console.log = log;
-      rmSync(home, { recursive: true, force: true });
-    }
+  it("reads the version a native binary reports", () => {
+    assert.equal(stage.versionFromOutput("0.25.1\n"), "0.25.1");
+    assert.equal(stage.versionFromOutput("tailscale-mcp v0.25.1"), "0.25.1");
+    assert.equal(stage.versionFromOutput("no version here"), null);
+    assert.equal(stage.versionFromOutput("0.25.1-rc.1"), null);
   });
 });

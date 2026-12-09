@@ -1,4 +1,5 @@
-// Helpers shared by scripts/check-oam-floor.mjs and scripts/check-yaw-mcp-floor.mjs.
+// Helpers shared by scripts/check-oam-floor.mjs and scripts/check-yaw-mcp-floor.mjs
+// (isMainModule also by stage-release-asset.mjs and update-manifests.mjs).
 // They used to be hand-copied into both, so a fix to one copy (the junction
 // realpath fix in isMainModule, CHANGELOG 0.23.1) had to be repeated by hand in
 // the other.

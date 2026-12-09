@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -17,8 +17,20 @@ async function loadHarness() {
   return import(pathToFileURL(resolve(repoRoot, "scripts", "live-probe.mjs")).href);
 }
 
+// Every temp dir a test makes without its own try/finally is recorded here
+// and removed once the file's tests finish, so a run leaves nothing in tmpdir.
+const tempDirs: string[] = [];
+function trackedTempDir(prefix: string): string {
+  const dir = mkdtempSync(resolve(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 function probeEnv(extra: Record<string, string> = {}): Record<string, string> {
-  const dir = mkdtempSync(resolve(tmpdir(), "yaw-fullpass-state-"));
+  const dir = trackedTempDir("yaw-fullpass-state-");
   return {
     TS_PROBE_FORBIDDEN_TAILNETS: "real.example.com,tailnet-real",
     LOCALAPPDATA: dir,
@@ -95,7 +107,7 @@ describe("live-probe full-pass fixes", () => {
       assert.rejects(
         () =>
           main(["provision", "--execute"], {
-            env: { LOCALAPPDATA: mkdtempSync(resolve(tmpdir(), "yaw-fullpass-st-")) },
+            env: { LOCALAPPDATA: trackedTempDir("yaw-fullpass-st-") },
             log: () => {},
           }),
         /TS_PROBE_FORBIDDEN_TAILNETS is empty/,
@@ -202,12 +214,14 @@ describe("release.sh full-pass fixes", () => {
       return index;
     };
     // Workstation only: CI mode never commits, tags or pushes.
-    const preflight = at('if [ "$IS_CI" != "true" ]; then\n  assert_release_branch\nfi\n');
+    const preflight = at(
+      'if [ "$IS_CI" != "true" ]; then\n  assert_release_branch\n  assert_up_to_date_with_origin\nfi\n',
+    );
     assert.ok(at("assert_release_branch() {") < preflight, "the guard is called before it is defined");
     for (const write of [
       'step 1 "Lint"',
       'npm version "$VERSION" --no-git-tag-version',
-      "server.json > server.tmp",
+      'server.json > "$SERVER_TMP"',
       "\npromote_changelog\n",
       'git commit -m "v',
       'git tag -a "v',
@@ -274,11 +288,56 @@ describe("release.sh full-pass fixes", () => {
     assert.match(out, /self-test passed/);
   });
 
-  it("a freshly downloaded mcp-publisher must execute before being cached", () => {
-    // No checksum asset exists upstream (probed 2026-10-09), so the one
-    // available check is that the binary runs; without it an HTML error page
-    // saved as a tarball gets cached and every later release fails opaquely.
-    assert.match(releaseSh, /if ! "\$MP" --version >\/dev\/null 2>&1; then/);
-    assert.match(releaseSh, /fail "Downloaded mcp-publisher does not execute/);
+  it("mcp-publisher is pinned, downloaded with --fail, hash-checked and version-checked", () => {
+    // It used to come from releases/latest with `curl -sL` (an HTTP error page
+    // saved as the tarball), was checked only by running it, and was cached
+    // forever at an unversioned path, so "latest" was whatever the first run got.
+    assert.match(releaseSh, /^ {2}MCP_PUBLISHER_VERSION=\d+\.\d+\.\d+$/m);
+    assert.doesNotMatch(releaseSh, /releases\/latest\/download/);
+    assert.match(releaseSh, /curl -fsSL [^\n]*"\$MP_TMP\/mp\.tar\.gz"/);
+    assert.match(releaseSh, /releases\/download\/v\$\{MCP_PUBLISHER_VERSION\}\//);
+    assert.match(releaseSh, /mcp-publisher-v\$\{MCP_PUBLISHER_VERSION\}/);
+    for (const target of [
+      "darwin_amd64",
+      "darwin_arm64",
+      "linux_amd64",
+      "linux_arm64",
+      "windows_amd64",
+      "windows_arm64",
+    ]) {
+      assert.match(releaseSh, new RegExp(`^ {4}${target}\\) +MP_SHA256=[0-9a-f]{64} ;;$`, "m"), target);
+    }
+    assert.match(releaseSh, /if \[ "\$MP_GOT_SHA" != "\$MP_SHA256" \]; then/);
+    // A cached binary is version-checked too, not only a fresh download.
+    assert.match(releaseSh, /\*"mcp-publisher \$\{MCP_PUBLISHER_VERSION\} "\*\) ;;/);
+  });
+
+  it("server.json sync compares both version fields and writes through mktemp", () => {
+    assert.match(releaseSh, /jq -r '"\\\(\.version\)\|\\\(\.packages\[0\]\.version\)"' server\.json/);
+    assert.match(releaseSh, /if \[ "\$SERVER_VERSIONS" != "\$\{VERSION\}\|\$\{VERSION\}" \]; then/);
+    assert.match(releaseSh, /SERVER_TMP=\$\(mktemp\)/);
+    assert.doesNotMatch(releaseSh, /server\.tmp/);
+  });
+
+  it("HEAD must contain a freshly fetched origin/main in pre-flight and again before the bump commit", () => {
+    assert.match(releaseSh, /git fetch --quiet origin main/);
+    assert.match(releaseSh, /git merge-base --is-ancestor origin\/main HEAD/);
+    const step4 = releaseSh.indexOf('step 4 "Commit, tag, and push"');
+    const recheck = releaseSh.indexOf("\n  assert_up_to_date_with_origin\n", step4);
+    assert.ok(recheck > step4 && recheck < releaseSh.indexOf('git commit -m "v', step4));
+  });
+
+  it("errtrace is on, step 6 reads only tags merged into HEAD, and the summary link comes from package.json", () => {
+    assert.match(releaseSh, /^set -Eeuo pipefail$/m);
+    assert.match(releaseSh, /PREV_TAG=\$\(git tag --merged HEAD --sort=-v:refname \| compute_prev_tag/);
+    assert.doesNotMatch(releaseSh, /github\.com\/YawLabs\/tailscale-mcp/);
+    assert.match(releaseSh, /REPO_URL=\$\(node -p "const r=require\('\.\/package\.json'\)\.repository/);
+  });
+
+  it("the npx smoke test keeps the last attempt's stderr and does not sleep after the final attempt", () => {
+    assert.doesNotMatch(releaseSh, /--version 2>\/dev\/null\)/);
+    assert.match(releaseSh, /--version 2>"\$SMOKE_ERR"\)/);
+    assert.match(releaseSh, /cat "\$SMOKE_ERR" >&2/);
+    assert.match(releaseSh, /\|\| \{ rm -rf "\$SMOKE_DIR"; fail "Smoke test failed/);
   });
 });
