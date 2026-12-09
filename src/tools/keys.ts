@@ -77,7 +77,7 @@ export const keyTools = [
         .string()
         .optional()
         .describe(
-          "Description for this key. Sanitized before sending, not rejected: '/' and '_' become '-', any other character that is not a letter, digit, space or hyphen is removed, repeated spaces collapse, and the result is truncated to 50 chars. Input that sanitizes to nothing is an error.",
+          "Description for this key. Sanitized before sending, not rejected: '/' and '_' become '-', any other character that is not a letter, digit, space or hyphen is removed, repeated spaces collapse, and the result is truncated to 50 chars. Empty or whitespace-only input is treated as omitted (no description is sent); input with visible characters that all get removed (e.g. '!!!') is an error.",
         ),
       // Auth key fields
       reusable: z
@@ -252,7 +252,7 @@ export const keyTools = [
         .string()
         .optional()
         .describe(
-          "Updated description. Sanitized before sending, not rejected: '/' and '_' become '-', any other character that is not a letter, digit, space or hyphen is removed, repeated spaces collapse, and the result is truncated to 50 chars. Input that sanitizes to nothing is an error.",
+          "Updated description. Sanitized before sending, not rejected: '/' and '_' become '-', any other character that is not a letter, digit, space or hyphen is removed, repeated spaces collapse, and the result is truncated to 50 chars. Empty or whitespace-only input is treated as omitted (the description is left unchanged); input with visible characters that all get removed (e.g. '!!!') is an error.",
         ),
       scopes: z.array(z.string()).optional().describe("(client/federated) Updated OAuth scopes"),
       tags: z.array(z.string()).optional().describe("Updated ACL tags (must start with 'tag:')"),

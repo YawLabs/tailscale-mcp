@@ -309,9 +309,16 @@ describe("Local CLI runner (runTailscaleCli)", () => {
 
     // Whitespace-only must fall through to discovery, and an ENOENT must not
     // be diagnosed as a bad TAILSCALE_BINARY.
+    // The expected value is computed with the variable DELETED: resolveBinary's
+    // override default re-reads TAILSCALE_BINARY, so computing it under "   "
+    // would run the same trim as the code under test and could not catch a
+    // regression in it.
+    delete process.env.TAILSCALE_BINARY;
+    const platformDefault = __localCliInternals.resolveBinary(process.platform);
     process.env.TAILSCALE_BINARY = "   ";
     await runTailscaleCli(["version"]);
-    assert.equal(captured?.file, __localCliInternals.resolveBinary(process.platform, undefined, undefined));
+    assert.notEqual(captured?.file, "   ");
+    assert.equal(captured?.file, platformDefault);
     installFakeExec((_file, _args, _options, cb) => {
       const err = Object.assign(new Error("spawn tailscale ENOENT"), { code: "ENOENT" });
       setImmediate(() => cb(err, "", ""));

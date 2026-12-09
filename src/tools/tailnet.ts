@@ -75,6 +75,16 @@ export const tailnetTools = [
         .max(43200)
         .optional()
         .describe("Admin console session timeout for members of this tailnet, in minutes (0-43200; 0 disables it)"),
+      // Kept in the schema only so a caller still passing it gets an error
+      // instead of a silent drop: the SDK parses input through this z.object,
+      // which strips unknown keys, so removing the key outright would let the
+      // call "succeed" without the change the caller asked for.
+      regionalRoutingOn: z
+        .unknown()
+        .optional()
+        .describe(
+          "Removed: read-only upstream, superseded by routeSelection. Passing it is an error; use routeSelection: 'regional-routing' instead.",
+        ),
     }),
     handler: async (input: {
       devicesApprovalOn?: boolean;
@@ -89,9 +99,16 @@ export const tailnetTools = [
       aclsExternallyManagedOn?: boolean;
       aclsExternalLink?: string;
       adminConsoleSessionTimeoutMinutes?: number;
+      regionalRoutingOn?: unknown;
     }) => {
+      const { regionalRoutingOn, ...settings } = input;
+      if (regionalRoutingOn !== undefined) {
+        throw new Error(
+          'regionalRoutingOn is no longer accepted: Tailscale\'s API documents it as read-only, superseded by routeSelection. Use routeSelection: "regional-routing" instead. Nothing was sent.',
+        );
+      }
       const body: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(input)) {
+      for (const [key, value] of Object.entries(settings)) {
         if (value !== undefined) body[key] = value;
       }
       if (Object.keys(body).length === 0) {

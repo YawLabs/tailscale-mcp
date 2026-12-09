@@ -446,7 +446,7 @@ export const deviceTools = [
   {
     name: "tailscale_set_devices_authorized",
     description:
-      "Authorize or deauthorize multiple devices in one call. Each device's POST runs in parallel; per-device errors are returned alongside the successes so a partial failure doesn't lose the work that succeeded. On partial failure the call still returns success (ok) with data: { authorized, succeeded, failed } -- inspect data.failed for the per-device errors (status 0 there means the id was rejected locally and nothing was sent). If EVERY device fails the call returns an error whose status is the first real HTTP status among the failures, or 400 when every id was rejected locally. POSTs are never retried, so on a large batch a rate-limited device lands in data.failed with status 429: re-call with just those ids, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight. Common use: authorize a batch of newly-enrolled CI hosts, or deauthorize a group of devices flagged by a security review.",
+      "Authorize or deauthorize multiple devices in one call. Each device's POST runs in parallel; per-device errors are returned alongside the successes so a partial failure doesn't lose the work that succeeded. On partial failure the call still returns success (ok) with data: { authorized, succeeded, failed } -- inspect data.failed for the per-device errors. Status 0 there means no HTTP response: with local: true the id was rejected locally and nothing was sent; without it the request got no response (network error, timeout, request budget exhausted) and the change may or may not have applied -- read the device back before retrying. If EVERY device fails the call returns an error whose status is 400 when every id was rejected locally, else the first real HTTP status among the failures, else 0 when no request got a response. POSTs are never retried, so on a large batch a rate-limited device lands in data.failed with status 429: re-call with just those ids, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight. Common use: authorize a batch of newly-enrolled CI hosts, or deauthorize a group of devices flagged by a security review.",
     annotations: {
       title: "Set devices authorized (bulk)",
       readOnlyHint: false,
@@ -489,26 +489,34 @@ export const deviceTools = [
               status: 0,
               error: err instanceof Error ? err.message : String(err),
             };
-            return { deviceId, res };
+            return { deviceId, res, local: true };
           }
           const res = await apiPost(path, { authorized: input.authorized });
-          return { deviceId, res };
+          return { deviceId, res, local: false };
         }),
       );
       const succeeded: string[] = [];
-      const failed: Record<string, { status: number; error: string }> = {};
-      for (const { deviceId, res } of results) {
+      const failed: Record<string, { status: number; error: string; local?: true }> = {};
+      for (const { deviceId, res, local } of results) {
         if (res.ok) succeeded.push(deviceId);
-        else failed[deviceId] = { status: res.status, error: res.error || `HTTP ${res.status}` };
+        else {
+          failed[deviceId] = { status: res.status, error: res.error || `HTTP ${res.status}` };
+          // Status 0 has two sources: an id refused here (nothing was sent)
+          // and an apiPost that got no response (transport failure, timeout,
+          // budget bail -- the POST may or may not have applied). `local`
+          // tells them apart.
+          if (local) failed[deviceId].local = true;
+        }
       }
       const failedCount = Object.keys(failed).length;
       if (failedCount === unique.length) {
-        // The top-level status is the first REAL HTTP status among the
-        // failures. Per-device entries keep status 0 for ids encPath refused
-        // (nothing was sent), but 0 is not an HTTP status and a caller
-        // branching on it would misread the whole call; when every failure is
-        // a local refusal, 400 says what it is -- the input was invalid.
-        const status = Object.values(failed).find((f) => f.status !== 0)?.status ?? 400;
+        // 400 only when EVERY failure is a local refusal: the input was
+        // invalid and nothing was sent. Otherwise the first real HTTP status
+        // among the failures; when no failure got a response at all, 0 --
+        // the same "no response received" status apiRequest itself returns,
+        // since inventing a gateway status would claim a reply that never came.
+        const failures = Object.values(failed);
+        const status = failures.every((f) => f.local) ? 400 : (failures.find((f) => f.status !== 0)?.status ?? 0);
         return {
           ok: false,
           status,
