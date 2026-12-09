@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { z } from "zod";
 import { findTool, installToolTestHarness } from "./tool-test-harness.js";
 
 describe("full-pass tools-b fixes", () => {
@@ -111,10 +112,26 @@ describe("full-pass tools-b fixes", () => {
         import("./tools/users.js").then((m) => m.userTools),
         import("./tools/webhooks.js").then((m) => m.webhookTools),
       ]);
-      const offenders = mods
-        .flat()
-        .filter((t) => (t as { description: string }).description.includes("—"))
-        .map((t) => t.name);
+      // Parameter describes too: they reach the agent in the same tools/list
+      // payload. Same walk as tools.test.ts's schemaDescriptions: a parameter
+      // NAMED `description` is an object, so it is walked into, not collected.
+      const schemaDescriptions = (node: unknown): string[] => {
+        if (Array.isArray(node)) return node.flatMap(schemaDescriptions);
+        if (node === null || typeof node !== "object") return [];
+        return Object.entries(node).flatMap(([key, value]) =>
+          key === "description" && typeof value === "string" ? [value] : schemaDescriptions(value),
+        );
+      };
+      const offenders: string[] = [];
+      let paramDescriptions = 0;
+      for (const t of mods.flat() as Array<{ name: string; description: string; inputSchema: z.ZodType }>) {
+        if (t.description.includes("—")) offenders.push(t.name);
+        const params = schemaDescriptions(z.toJSONSchema(t.inputSchema, { io: "input", unrepresentable: "any" }));
+        paramDescriptions += params.length;
+        if (params.some((d) => d.includes("—"))) offenders.push(`${t.name} (parameter)`);
+      }
+      // Tripwire: a walk that silently stopped extracting would pass by finding nothing.
+      assert.ok(paramDescriptions > 0, "expected parameter descriptions to sweep, found none");
       assert.deepEqual(offenders, []);
     });
   });

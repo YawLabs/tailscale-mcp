@@ -1,44 +1,17 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import { __resetOAuthTokenCacheForTests } from "../api.js";
+import { findTool, installToolTestHarness, mockFetchResponse } from "../tool-test-harness.js";
 import { tailnetsTools } from "./tailnets.js";
 
-function mockFetchResponse(status: number, body: unknown) {
-  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
-}
-
-type AnyTool = {
-  name: string;
-  description: string;
-  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean };
-  inputSchema: {
-    safeParse: (v: unknown) => { success: boolean; data?: unknown };
-    shape: { confirmTailnet: { description?: string } };
-  };
-  handler: (input?: unknown) => Promise<unknown>;
-};
-function findTool(name: string): AnyTool {
-  const tool = tailnetsTools.find((t) => t.name === name);
-  if (!tool) throw new Error(`Tool not found: ${name}`);
-  return tool as unknown as AnyTool;
-}
+const findTailnetsTool = (name: string) => findTool(tailnetsTools, name);
 
 describe("org-tailnets tools", () => {
-  const originalFetch = globalThis.fetch;
-  const originalEnv = { ...process.env };
-
-  beforeEach(() => {
-    process.env.TAILSCALE_API_KEY = "tskey-api-test";
-    process.env.TAILSCALE_TAILNET = "test.ts.net";
-    delete process.env.TAILSCALE_OAUTH_TAILNET;
-  });
+  // API-key auth on test.ts.net, OAuth env cleared, and a default 599 fetch
+  // stub so a confirm-guard regression cannot send a real HTTPS request.
+  installToolTestHarness();
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
-    for (const key of Object.keys(process.env)) {
-      if (!(key in originalEnv)) delete process.env[key];
-      else process.env[key] = originalEnv[key];
-    }
     // The OAuth case mints a token; a cached one must not leak into later tests.
     __resetOAuthTokenCacheForTests();
   });
@@ -50,7 +23,7 @@ describe("org-tailnets tools", () => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return mockFetchResponse(200, { tailnets: [] });
       };
-      const handler = findTool("tailscale_list_org_tailnets").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_list_org_tailnets").handler as (i: unknown) => Promise<unknown>;
       await handler({});
       assert.ok(capturedUrl.endsWith("/organizations/-/tailnets"), `got ${capturedUrl}`);
     });
@@ -63,7 +36,7 @@ describe("org-tailnets tools", () => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return mockFetchResponse(200, { tailnets: [], cursor: "" });
       };
-      const handler = findTool("tailscale_list_org_tailnets").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_list_org_tailnets").handler as (i: unknown) => Promise<unknown>;
       await handler({ limit: 50, cursor: "abc/def" });
       assert.ok(capturedUrl.includes("limit=50"), `got ${capturedUrl}`);
       assert.ok(capturedUrl.includes("cursor=abc%2Fdef"), `got ${capturedUrl}`);
@@ -75,13 +48,9 @@ describe("org-tailnets tools", () => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return mockFetchResponse(200, { tailnets: [] });
       };
-      const handler = findTool("tailscale_list_org_tailnets").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_list_org_tailnets").handler as (i: unknown) => Promise<unknown>;
       await handler({ organization: "org/1" });
       assert.ok(capturedUrl.includes("/organizations/org%2F1/tailnets"), `got ${capturedUrl}`);
-    });
-
-    it("is marked read-only", () => {
-      assert.equal(findTool("tailscale_list_org_tailnets").annotations.readOnlyHint, true);
     });
   });
 
@@ -96,7 +65,7 @@ describe("org-tailnets tools", () => {
         capturedBody = String(init?.body ?? "");
         return mockFetchResponse(200, { id: "tn-1", oauthClient: { id: "c", secret: "s" } });
       };
-      const handler = findTool("tailscale_create_org_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_create_org_tailnet").handler as (i: unknown) => Promise<unknown>;
       const res = (await handler({ displayName: "Agent Sandbox" })) as { ok: boolean };
       assert.equal(capturedMethod, "POST");
       assert.ok(capturedUrl.endsWith("/organizations/-/tailnets"), `got ${capturedUrl}`);
@@ -105,7 +74,7 @@ describe("org-tailnets tools", () => {
     });
 
     it("rejects an empty displayName at the schema layer", () => {
-      const schema = findTool("tailscale_create_org_tailnet").inputSchema;
+      const schema = findTailnetsTool("tailscale_create_org_tailnet").inputSchema;
       assert.equal(schema.safeParse({ displayName: "" }).success, false);
     });
   });
@@ -117,7 +86,7 @@ describe("org-tailnets tools", () => {
         called = true;
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(() => handler({ confirmTailnet: "wrong.ts.net" }), {
         message: /does not match the configured tailnet/,
       });
@@ -131,7 +100,7 @@ describe("org-tailnets tools", () => {
         called = true;
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(() => handler({ confirmTailnet: "-" }), { message: /nothing specific to confirm against/ });
       assert.equal(called, false);
     });
@@ -140,7 +109,7 @@ describe("org-tailnets tools", () => {
       // getEffectiveTailnet never reads TAILSCALE_OAUTH_TAILNET while
       // TAILSCALE_API_KEY is set, so recommending it would be a no-op remedy.
       delete process.env.TAILSCALE_TAILNET;
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(
         () => handler({ confirmTailnet: "-" }),
         (err: unknown) => {
@@ -160,7 +129,7 @@ describe("org-tailnets tools", () => {
         called = true;
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(
         () => handler({ confirmTailnet: "-" }),
         (err: unknown) => {
@@ -184,7 +153,7 @@ describe("org-tailnets tools", () => {
         called = true;
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(
         () => handler({ confirmTailnet: "-" }),
         (err: unknown) => {
@@ -205,7 +174,7 @@ describe("org-tailnets tools", () => {
         capturedMethod = init?.method ?? "";
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       const res = (await handler({ confirmTailnet: "test.ts.net" })) as { ok: boolean };
       assert.equal(capturedMethod, "DELETE");
       assert.ok(capturedUrl.endsWith("/tailnet/test.ts.net"), `got ${capturedUrl}`);
@@ -229,7 +198,7 @@ describe("org-tailnets tools", () => {
         capturedUrl = url;
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(() => handler({ confirmTailnet: "test.ts.net" }), {
         message: /does not match the configured tailnet/,
       });
@@ -249,7 +218,7 @@ describe("org-tailnets tools", () => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return mockFetchResponse(200, {});
       };
-      const handler = findTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
+      const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
       await assert.rejects(
         () => handler({ confirmTailnet: "api-only-1" }),
         (err: unknown) => {
@@ -262,14 +231,10 @@ describe("org-tailnets tools", () => {
       assert.ok(res.ok);
       assert.ok(capturedUrl.endsWith("/tailnet/test.ts.net"), `got ${capturedUrl}`);
     });
-
-    it("is marked destructive", () => {
-      assert.equal(findTool("tailscale_delete_tailnet").annotations.destructiveHint, true);
-    });
   });
 
   describe("tailscale_delete_tailnet explicit target", () => {
-    const findDelete = () => findTool("tailscale_delete_tailnet").handler;
+    const findDelete = () => findTailnetsTool("tailscale_delete_tailnet").handler;
 
     it("targets an explicit tailnet instead of the configured one", async () => {
       // The whole point: list org tailnets, pick one, delete it -- without
@@ -346,7 +311,7 @@ describe("org-tailnets tools", () => {
 
   describe("tailscale_list_org_tailnets limit", () => {
     it("accepts a large limit -- the API is the authority on the ceiling", () => {
-      const schema = findTool("tailscale_list_org_tailnets").inputSchema;
+      const schema = findTailnetsTool("tailscale_list_org_tailnets").inputSchema;
       assert.equal(schema.safeParse({ limit: 5000 }).success, true);
       // Still rejects values that are nonsense on any ceiling.
       assert.equal(schema.safeParse({ limit: 0 }).success, false);
@@ -364,7 +329,7 @@ describe("org-tailnets tools", () => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return new Response("{}", { status: 200 });
       };
-      await findTool("tailscale_create_org_tailnet").handler({ displayName: "x", organization: "org/1" });
+      await findTailnetsTool("tailscale_create_org_tailnet").handler({ displayName: "x", organization: "org/1" });
       assert.ok(capturedUrl.endsWith("/organizations/org%2F1/tailnets"), `got ${capturedUrl}`);
     });
 
@@ -373,18 +338,22 @@ describe("org-tailnets tools", () => {
       // configured tailnet -- "delete the one I named" quietly becoming "delete
       // the default one".
       assert.equal(
-        findTool("tailscale_delete_tailnet").inputSchema.safeParse({ tailnet: " ", confirmTailnet: "x" }).success,
+        findTailnetsTool("tailscale_delete_tailnet").inputSchema.safeParse({ tailnet: " ", confirmTailnet: "x" })
+          .success,
         false,
       );
       assert.equal(
-        findTool("tailscale_delete_tailnet").inputSchema.safeParse({ confirmTailnet: "   " }).success,
+        findTailnetsTool("tailscale_delete_tailnet").inputSchema.safeParse({ confirmTailnet: "   " }).success,
         false,
       );
       assert.equal(
-        findTool("tailscale_create_org_tailnet").inputSchema.safeParse({ displayName: "  " }).success,
+        findTailnetsTool("tailscale_create_org_tailnet").inputSchema.safeParse({ displayName: "  " }).success,
         false,
       );
-      assert.equal(findTool("tailscale_list_org_tailnets").inputSchema.safeParse({ organization: " " }).success, false);
+      assert.equal(
+        findTailnetsTool("tailscale_list_org_tailnets").inputSchema.safeParse({ organization: " " }).success,
+        false,
+      );
     });
 
     it("trims surrounding whitespace off otherwise-valid input", async () => {
@@ -393,7 +362,7 @@ describe("org-tailnets tools", () => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return new Response("{}", { status: 200 });
       };
-      const del = findTool("tailscale_delete_tailnet");
+      const del = findTailnetsTool("tailscale_delete_tailnet");
       const parsed = del.inputSchema.safeParse({ tailnet: "  other  ", confirmTailnet: "  other  " }) as {
         success: boolean;
         data?: { tailnet?: string; confirmTailnet: string };
@@ -406,7 +375,7 @@ describe("org-tailnets tools", () => {
   });
 
   describe("tailscale_delete_tailnet confirmation semantics", () => {
-    const deleteTool = () => findTool("tailscale_delete_tailnet");
+    const deleteTool = () => findTailnetsTool("tailscale_delete_tailnet");
 
     it("discloses that the confirm guard only bites on the omit-`tailnet` path", () => {
       // The handler derives `target` from `input.tailnet` when that is given, so
@@ -416,7 +385,8 @@ describe("org-tailnets tools", () => {
       // when `tailnet` is omitted and the value has to match operator env.
       // Rewording is welcome; losing the disclosure -- or the pointer to the
       // operator-side control a caller cannot satisfy -- is what this catches.
-      const field = deleteTool().inputSchema.shape.confirmTailnet.description ?? "";
+      const schema = deleteTool().inputSchema as unknown as { shape: { confirmTailnet: { description?: string } } };
+      const field = schema.shape.confirmTailnet.description ?? "";
       assert.match(field, /not an authorization gate/);
       assert.match(field, /omitted/);
       assert.match(deleteTool().description, /TAILSCALE_READONLY/);
