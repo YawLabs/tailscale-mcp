@@ -43,7 +43,9 @@ export const serviceTools = [
     annotations: {
       title: "Update service",
       readOnlyHint: false,
-      destructiveHint: false,
+      // PUT whose replace semantics are unverified (finding C3): it may clear
+      // omitted fields such as ports or tags, so it is treated as an overwrite.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },

@@ -561,7 +561,7 @@ describe("coverage diagnostic", () => {
   // `engines` stays at 20.11 because that floor is about RUNNING the server, and
   // this script is a development diagnostic.
   //
-  // Two rows in that report read FALSE on this suite's exact shape, which is why
+  // Rows in that report read FALSE in two ways on this suite's exact shape, which is why
   // the script carries exclusions and no threshold:
   //
   //   1. `dist/index.js` reports around 34% line / 20% funcs with its uncovered
@@ -573,16 +573,19 @@ describe("coverage diagnostic", () => {
   //   2. `dist/tools/posture.js` under-reports (~77% line / 25% funcs, listing
   //      all five handler bodies as uncovered) while running
   //      `node --experimental-test-coverage --test dist/handlers.test.js` alone
-  //      reports the same file at 100. Cause: tools.test.ts cache-busts with
-  //      `import("./posture.js?enumcase=1")` to re-evaluate the module, which
-  //      registers a SECOND script URL for one file, and the reporter collapses
-  //      the two rows to the worse one. Deterministic, not a race -- identical
-  //      under --test-concurrency=1. Not excludable without losing the file
+  //      reports the same file at 100. Cause: tools.test.ts cache-busts the
+  //      module to re-evaluate it -- `import("./posture.js?staticenum=1")` and
+  //      `import("./posture.js?enumcase=1")` -- which registers EXTRA script
+  //      URLs for one file, and the reporter collapses the rows to the worst
+  //      one. `dist/tools/webhooks.js` is loaded the same two ways
+  //      (`?staticenum=1`, `?enumcase=1`) and is subject to the same
+  //      under-report. Deterministic, not a race -- identical under
+  //      --test-concurrency=1. Not excludable without losing the files
   //      entirely, so it is documented here instead.
   //
   // Hence: a diagnostic, deliberately not wired into `npm test` and deliberately
-  // carrying no threshold flag. A gate set against those two rows would either
-  // sit below the real number to accommodate them, or fail the build over five
+  // carrying no threshold flag. A gate set against those rows would either
+  // sit below the real number to accommodate them, or fail the build over
   // phantom uncovered handlers.
   const pkg = readJson("package.json");
   const scripts = pkg.scripts as Record<string, string>;

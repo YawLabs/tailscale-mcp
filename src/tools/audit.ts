@@ -12,7 +12,7 @@ import { apiGet, getTailnet } from "../api.js";
  * but regex-passing strings (e.g. month=13) still fail client-side rather than at
  * the Tailscale API.
  */
-function assertRFC3339(value: string, label: string): void {
+export function assertRFC3339(value: string, label: string): void {
   // Hour, minute and second are bounded here rather than left to Date.parse:
   // JS accepts "T24:00:00" (as the next midnight) where Go's RFC3339 parser
   // rejects hour 24, and the date round trip below checks only y/m/d. Second 60

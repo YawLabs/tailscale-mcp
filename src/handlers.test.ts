@@ -1,94 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
 import { describe, it, mock } from "node:test";
-import { fileURLToPath } from "node:url";
 import { findTool, installToolTestHarness, mockFetchResponse } from "./tool-test-harness.js";
-
-// Resolve via import.meta.url, as the `repoRoot` constants in
-// release-metadata.test.ts and launcher.test.ts already do: the compiled test
-// lives in dist/, so the repo root is one level up and process.cwd() is not
-// something to rely on.
-const LIVE_FIXTURE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "fixtures", "live");
-
-/**
- * Load one recorded exchange written by scripts/live-probe.mjs.
- *
- * The companion to mockFetchResponse (tool-test-harness.ts), and the reason it
- * is worth having:
- * every response pinned in this file today was hand-built by whoever wrote the
- * test, so it can only ever confirm what that author already believed. A
- * fixture is an OBSERVATION -- the status, headers and body a real Tailscale
- * tailnet returned for a request this server actually emitted. Feed
- * `fx.response` to mockFetchResponse and assert the handler's emitted body
- * deep-equals `fx.request.body`, and the pin comes from something that was
- * observed to be accepted rather than from an assumption.
- *
- * `fixtures/live/` is empty today. Nothing has been observed yet, so nothing
- * here loads a fixture in anger; the loader lands with the harness so the
- * fixtures have somewhere to go the day the owner runs it.
- */
-function loadLiveFixture(probeId: string, step: number, root: string = LIVE_FIXTURE_ROOT) {
-  const dir = resolve(root, probeId);
-  const prefix = `${String(step).padStart(2, "0")}-`;
-  const match = existsSync(dir)
-    ? readdirSync(dir).find((name) => name.startsWith(prefix) && name.endsWith(".json"))
-    : undefined;
-  if (!match) {
-    throw new Error(
-      `No live fixture for ${probeId} step ${step} under ${dir}. Fixtures are recorded by ` +
-        '`node scripts/live-probe.mjs run <probeId> --execute` -- see CONTRIBUTING.md, "Live shape probes". ' +
-        "Nothing in this repo has been observed against a live tailnet yet.",
-    );
-  }
-  return JSON.parse(readFileSync(resolve(dir, match), "utf-8")) as {
-    probeId: string;
-    step: number;
-    arm: string;
-    provenance: Record<string, unknown>;
-    request: { method: string; path: string; headers: Record<string, string>; body: unknown } | null;
-    response: { status: number; headers: Record<string, string>; body: unknown } | null;
-  };
-}
-
-describe("loadLiveFixture", () => {
-  it("reads a recorded exchange by probe id and step", () => {
-    const tmp = mkdtempSync(resolve(tmpdir(), "yaw-live-fixture-"));
-    try {
-      mkdirSync(resolve(tmp, "P1-C6-log-end"), { recursive: true });
-      writeFileSync(
-        resolve(tmp, "P1-C6-log-end", "02-current-p1-c6-log-end.json"),
-        JSON.stringify({
-          probeId: "P1-C6-log-end",
-          step: 2,
-          arm: "current",
-          provenance: { capturedAt: "2026-01-01T00:00:00.000Z" },
-          request: { method: "GET", path: "/tailnet/{tailnet}/logging/configuration?start=x", headers: {}, body: null },
-          response: { status: 400, headers: { "content-type": "application/json" }, body: { message: "end required" } },
-        }),
-        "utf-8",
-      );
-      const fx = loadLiveFixture("P1-C6-log-end", 2, tmp);
-      assert.equal(fx.arm, "current");
-      assert.equal(fx.response?.status, 400);
-      // The fields a test feeds to mockFetchResponse come back as recorded.
-      assert.deepEqual(fx.response?.body, { message: "end required" });
-      assert.equal(fx.request?.method, "GET");
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("names the directory and the recording command when a fixture is missing", () => {
-    const tmp = mkdtempSync(resolve(tmpdir(), "yaw-live-fixture-"));
-    try {
-      assert.throws(() => loadLiveFixture("P1-C6-log-end", 2, tmp), /live-probe\.mjs run/);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-});
 
 /**
  * Shared harness for the four tailscale_diff_acl_access describes below. Each
@@ -1519,15 +1431,19 @@ describe("Tool handlers", () => {
     it("should call the correct attributes endpoint", async () => {
       const { deviceTools } = await import("./tools/devices.js");
       let capturedUrl = "";
-      globalThis.fetch = async (input: RequestInfo | URL) => {
+      let capturedMethod = "";
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
+        capturedMethod = init?.method ?? "GET";
         return mockFetchResponse(200, { attributes: {} });
       };
 
       const handler = findTool(deviceTools, "tailscale_get_device_posture_attributes").handler as (input: {
         deviceId: string;
       }) => Promise<unknown>;
-      await handler({ deviceId: "dev-123" });
+      const res = (await handler({ deviceId: "dev-123" })) as { ok: boolean };
+      assert.equal(res.ok, true);
+      assert.equal(capturedMethod, "GET");
       assert.ok(capturedUrl.includes("/device/dev-123/attributes"));
     });
   });
@@ -2087,15 +2003,19 @@ describe("Tool handlers", () => {
     it("should GET /device/{id}/routes", async () => {
       const { deviceTools } = await import("./tools/devices.js");
       let capturedUrl = "";
-      globalThis.fetch = async (input: RequestInfo | URL) => {
+      let capturedMethod = "";
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
+        capturedMethod = init?.method ?? "GET";
         return mockFetchResponse(200, { advertisedRoutes: [], enabledRoutes: [] });
       };
-      await (
+      const res = (await (
         findTool(deviceTools, "tailscale_get_device_routes").handler as (input: {
           deviceId: string;
         }) => Promise<unknown>
-      )({ deviceId: "dev-1" });
+      )({ deviceId: "dev-1" })) as { ok: boolean };
+      assert.equal(res.ok, true);
+      assert.equal(capturedMethod, "GET");
       assert.ok(capturedUrl.includes("/device/dev-1/routes"));
     });
   });
@@ -2164,10 +2084,12 @@ describe("Tool handlers", () => {
       let capturedUrl = "";
       let capturedBody: string | undefined;
       let capturedContentType: string | undefined;
+      let capturedMethod = "";
       globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         capturedBody = init?.body as string;
         capturedContentType = new Headers(init?.headers).get("Content-Type") ?? undefined;
+        capturedMethod = init?.method ?? "GET";
         return mockFetchResponse(200, { matches: [] });
       };
       await (
@@ -2181,6 +2103,7 @@ describe("Tool handlers", () => {
         type: "user",
         previewFor: "user@example.com",
       });
+      assert.equal(capturedMethod, "POST");
       assert.ok(capturedUrl.includes("/acl/preview"));
       assert.ok(capturedUrl.includes("type=user"));
       assert.ok(capturedUrl.includes("previewFor=user%40example.com"));
@@ -2195,11 +2118,15 @@ describe("Tool handlers", () => {
     it("should GET /tailnet/{tailnet}/dns/nameservers", async () => {
       const { dnsTools } = await import("./tools/dns.js");
       let capturedUrl = "";
-      globalThis.fetch = async (input: RequestInfo | URL) => {
+      let capturedMethod = "";
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
+        capturedMethod = init?.method ?? "GET";
         return mockFetchResponse(200, { dns: ["8.8.8.8"] });
       };
-      await findTool(dnsTools, "tailscale_get_nameservers").handler();
+      const res = (await findTool(dnsTools, "tailscale_get_nameservers").handler()) as { ok: boolean };
+      assert.equal(res.ok, true);
+      assert.equal(capturedMethod, "GET");
       assert.ok(capturedUrl.includes("/dns/nameservers"));
     });
   });
@@ -2226,11 +2153,15 @@ describe("Tool handlers", () => {
     it("should GET /dns/searchpaths", async () => {
       const { dnsTools } = await import("./tools/dns.js");
       let capturedUrl = "";
-      globalThis.fetch = async (input: RequestInfo | URL) => {
+      let capturedMethod = "";
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
+        capturedMethod = init?.method ?? "GET";
         return mockFetchResponse(200, { searchPaths: [] });
       };
-      await findTool(dnsTools, "tailscale_get_search_paths").handler();
+      const res = (await findTool(dnsTools, "tailscale_get_search_paths").handler()) as { ok: boolean };
+      assert.equal(res.ok, true);
+      assert.equal(capturedMethod, "GET");
       assert.ok(capturedUrl.includes("/dns/searchpaths"));
     });
   });
@@ -2861,6 +2792,24 @@ describe("Tool handlers", () => {
         message: /must start with 'custom:'/,
       });
     });
+
+    it("should reject a non-RFC3339 expiry before sending anything", async () => {
+      const { deviceTools } = await import("./tools/devices.js");
+      let called = false;
+      globalThis.fetch = async () => {
+        called = true;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(deviceTools, "tailscale_set_device_posture_attribute").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      for (const expiry of ["tomorrow", "2026-12-01", "2026-02-30T00:00:00Z", "2026-12-01t00:00:00z"]) {
+        await assert.rejects(() => handler({ deviceId: "dev-1", attributeKey: "custom:a", value: "v", expiry }), {
+          message: /expiry must be a valid RFC3339/,
+        });
+      }
+      assert.equal(called, false, "an invalid expiry must not reach the API");
+    });
   });
 
   describe("tailscale_delete_device_posture_attribute validation", () => {
@@ -2919,6 +2868,29 @@ describe("Tool handlers", () => {
       await assert.rejects(() => handler({ nodes: { "dev-a": { badKey: { value: "v" } } } }), {
         message: /must start with 'custom:'/,
       });
+    });
+
+    it("should reject a non-RFC3339 expiry on any node before sending anything", async () => {
+      const { deviceTools } = await import("./tools/devices.js");
+      let called = false;
+      globalThis.fetch = async () => {
+        called = true;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(deviceTools, "tailscale_batch_update_posture_attributes").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(
+        () =>
+          handler({
+            nodes: {
+              "dev-a": { "custom:ok": { value: true, expiry: "2026-12-01T00:00:00Z" }, "custom:gone": null },
+              "dev-b": { "custom:flag": { value: "ok", expiry: "next week" } },
+            },
+          }),
+        { message: /expiry for dev-b custom:flag must be a valid RFC3339.*next week/ },
+      );
+      assert.equal(called, false, "an invalid expiry must not reach the API");
     });
   });
 
@@ -3202,9 +3174,23 @@ describe("Tool handlers", () => {
       ) => Promise<{ ok: boolean; status: number; error: string }>;
       const result = await handler({ deviceIds: [".", ".."], authorized: false });
       assert.equal(result.ok, false);
-      assert.equal(result.status, 0);
+      // 400, not 0: every failure was a local input refusal, and 0 is not an
+      // HTTP status a caller can branch on.
+      assert.equal(result.status, 400);
       assert.match(result.error, /All 2 device updates failed/);
       assert.equal(fetches, 0);
+    });
+
+    it("should report the first real HTTP status when all fail and an encPath refusal comes first", async () => {
+      const { deviceTools } = await import("./tools/devices.js");
+      globalThis.fetch = async () => mockFetchResponse(403, { message: "forbidden" });
+      const handler = findTool(deviceTools, "tailscale_set_devices_authorized").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean; status: number; error: string }>;
+      const result = await handler({ deviceIds: [".", "dev-1"], authorized: true });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 403);
+      assert.match(result.error, /All 2 device updates failed/);
     });
   });
 
@@ -5821,6 +5807,29 @@ describe("tailscale_diff_acl_access", () => {
     assert.equal(res.data?.truncated, true);
   });
 
+  it("checks an explicit principals list beyond the default cap when maxPrincipals is omitted", async () => {
+    // The schema tells callers to pass an explicit list to check users beyond
+    // the cap; the default cap of 25 must therefore not truncate that list.
+    let previewCalls = 0;
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/acl/preview")) {
+        previewCalls++;
+        const principal = new URL(url).searchParams.get("previewFor") ?? "";
+        return mockFetchResponse(200, preview([{ ports: ["tag:prod:22"], lineNumber: 1 }], principal));
+      }
+      if (url.includes("/users")) return mockFetchResponse(200, { users: [] });
+      return mockFetchResponse(200, BASELINE);
+    };
+
+    const principals = Array.from({ length: 30 }, (_, i) => `p${i}@example.com`);
+    const res = await runDiff({ policy: '{"acls":[]}', principals });
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.principalsCompared, 30);
+    assert.equal(res.data?.truncated, false);
+    assert.equal(previewCalls, 60, "two preview calls per explicit principal");
+  });
+
   it("fails loudly when no user loginNames can be resolved", async () => {
     // The alternative is a diff over zero principals, which serializes as a
     // clean result and would be read as "this change affects nobody".
@@ -6491,5 +6500,42 @@ describe("tailscale_diff_acl_access -- posture definitions", () => {
     assert.match(res.data?.scope ?? "", /Posture definition changes ARE compared/);
     assert.match(res.data?.scope ?? "", /tags or groups/);
     assert.ok(!/port list is narrowed/.test(res.data?.scope ?? ""), "that limitation does not exist");
+  });
+});
+
+describe("catalog: a write-only group emptied by the write gate", () => {
+  // A group whose every tool is a write registers nothing when the write gate
+  // withholds it, so it reads as "not loaded". The cause is the gate, and the
+  // remedy must be the gate's -- not the "please report this bug" fallback.
+  const registry = {
+    devices: [{ name: "list_devices", annotations: { readOnlyHint: true } }],
+    writer: [
+      { name: "do_a", annotations: { readOnlyHint: false } },
+      { name: "do_b", annotations: {} },
+    ],
+  };
+  const base = {
+    fullRegistry: registry,
+    registeredNames: new Set(["list_devices"]),
+    toolsEnv: undefined,
+    profileEnv: undefined,
+    writeGroupsEnv: undefined,
+    readonlyMode: false,
+    localCliEnabled: false,
+  };
+
+  it("names TAILSCALE_READONLY when readonly mode withheld it", async () => {
+    const { buildGroupReports } = await import("./tools/meta.js");
+    const r = buildGroupReports({ ...base, readonlyMode: true }).find((g) => g.group === "writer");
+    assert.equal(r?.status, "unavailable");
+    assert.match(r?.reason ?? "", /TAILSCALE_READONLY/);
+    assert.equal(r?.toEnable, "unset TAILSCALE_READONLY");
+  });
+
+  it("names TAILSCALE_WRITE_GROUPS when the write grant left it out", async () => {
+    const { explainTool } = await import("./tools/meta.js");
+    const r = explainTool("do_a", { ...base, writeGroupsEnv: "devices" }) as { toEnable?: string };
+    assert.match(r.toEnable ?? "", /add "writer" to TAILSCALE_WRITE_GROUPS/);
+    assert.ok(!/report this/.test(r.toEnable ?? ""), "must not fall through to the bug-report branch");
   });
 });

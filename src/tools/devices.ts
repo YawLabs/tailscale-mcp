@@ -11,6 +11,7 @@ import {
   getTailnet,
   validateTags,
 } from "../api.js";
+import { assertRFC3339 } from "./audit.js";
 
 // Validate that a string parses as `<ipv4>/<0-32>` or `<ipv6>/<0-128>`. The
 // Tailscale API is the authoritative validator for tailnet-specific rules
@@ -70,10 +71,18 @@ export const deviceTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
+      // Deliberately a free string, unlike get_device's enum: the undocumented
+      // comma-list form has shipped since the first commit and no live call
+      // has settled what the server does with it (probe P12,
+      // scripts/lib/probe-plans/p12-devices-fields-projection.mjs). Narrowing
+      // it to the enum on a reading of the docs alone would be a breaking
+      // change, so both descriptions name the difference instead.
       fields: z
         .string()
         .optional()
-        .describe(`${DEVICE_FIELDS_DESC} Any other value is forwarded unvalidated; Tailscale documents none.`),
+        .describe(
+          `${DEVICE_FIELDS_DESC} Any other value is forwarded unvalidated; Tailscale documents none. Unlike tailscale_get_device, which accepts only 'all' or 'default', this tool does not restrict the value.`,
+        ),
       filters: z
         .record(z.string(), z.union([z.string(), z.array(z.string()).min(1)]))
         .optional()
@@ -119,7 +128,12 @@ export const deviceTools = [
     },
     inputSchema: z.object({
       deviceId: z.string().trim().min(1).describe(`The device ID. ${DEVICE_ID_HINT}`),
-      fields: z.enum(["all", "default"]).optional().describe(DEVICE_FIELDS_DESC),
+      fields: z
+        .enum(["all", "default"])
+        .optional()
+        .describe(
+          `${DEVICE_FIELDS_DESC} Only 'all' and 'default' are accepted here; tailscale_list_devices forwards other values unvalidated.`,
+        ),
     }),
     handler: async (input: { deviceId: string; fields?: "all" | "default" }) => {
       // Omitted stays omitted: no query string at all rather than a default of
@@ -337,6 +351,9 @@ export const deviceTools = [
       if (!input.attributeKey.startsWith("custom:")) {
         throw new Error(`attributeKey must start with 'custom:' prefix, got: '${input.attributeKey}'`);
       }
+      // Same RFC3339 check the audit/flow-log tools use, so a malformed expiry
+      // fails locally with the rule spelled out instead of as an API 400.
+      if (input.expiry !== undefined) assertRFC3339(input.expiry, "expiry");
       const body: Record<string, unknown> = { value: input.value };
       if (input.expiry !== undefined) body.expiry = input.expiry;
       if (input.comment !== undefined) body.comment = input.comment;
@@ -429,7 +446,7 @@ export const deviceTools = [
   {
     name: "tailscale_set_devices_authorized",
     description:
-      "Authorize or deauthorize multiple devices in one call. Each device's POST runs in parallel; per-device errors are returned alongside the successes so a partial failure doesn't lose the work that succeeded. On partial failure the call still returns success (ok) with data: { authorized, succeeded, failed } -- inspect data.failed for the per-device errors. POSTs are never retried, so on a large batch a rate-limited device lands in data.failed with status 429: re-call with just those ids, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight. Common use: authorize a batch of newly-enrolled CI hosts, or deauthorize a group of devices flagged by a security review.",
+      "Authorize or deauthorize multiple devices in one call. Each device's POST runs in parallel; per-device errors are returned alongside the successes so a partial failure doesn't lose the work that succeeded. On partial failure the call still returns success (ok) with data: { authorized, succeeded, failed } -- inspect data.failed for the per-device errors (status 0 there means the id was rejected locally and nothing was sent). If EVERY device fails the call returns an error whose status is the first real HTTP status among the failures, or 400 when every id was rejected locally. POSTs are never retried, so on a large batch a rate-limited device lands in data.failed with status 429: re-call with just those ids, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight. Common use: authorize a batch of newly-enrolled CI hosts, or deauthorize a group of devices flagged by a security review.",
     annotations: {
       title: "Set devices authorized (bulk)",
       readOnlyHint: false,
@@ -486,10 +503,15 @@ export const deviceTools = [
       }
       const failedCount = Object.keys(failed).length;
       if (failedCount === unique.length) {
-        const first = Object.values(failed)[0];
+        // The top-level status is the first REAL HTTP status among the
+        // failures. Per-device entries keep status 0 for ids encPath refused
+        // (nothing was sent), but 0 is not an HTTP status and a caller
+        // branching on it would misread the whole call; when every failure is
+        // a local refusal, 400 says what it is -- the input was invalid.
+        const status = Object.values(failed).find((f) => f.status !== 0)?.status ?? 400;
         return {
           ok: false,
-          status: first.status,
+          status,
           error: `All ${failedCount} device updates failed: ${JSON.stringify(failed)}`,
         };
       }
@@ -556,6 +578,13 @@ export const deviceTools = [
         throw new Error(
           `All attribute keys must start with 'custom:' prefix. Invalid keys: ${[...new Set(invalidKeys)].join(", ")}`,
         );
+      }
+      // Validate every expiry before sending anything: one bad value would
+      // otherwise fail the whole bulk PATCH at the API with a terse 400.
+      for (const [deviceId, attrs] of Object.entries(input.nodes)) {
+        for (const [key, config] of Object.entries(attrs)) {
+          if (config?.expiry !== undefined) assertRFC3339(config.expiry, `expiry for ${deviceId} ${key}`);
+        }
       }
       const body: Record<string, unknown> = { nodes: input.nodes };
       if (input.comment !== undefined) body.comment = input.comment;

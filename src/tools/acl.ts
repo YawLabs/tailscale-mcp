@@ -423,7 +423,7 @@ export const aclTools = [
     name: "tailscale_diff_acl_access",
     description:
       "Answer 'who loses access?' before applying an ACL change. Compares the CURRENT policy against a proposed one and reports, per user, which destinations they gain and lose. Run this before the ACL update tool -- ACL validation only checks syntax and the policy's own tests block, so a policy with no tests validates clean while revoking everyone. " +
-      "LIMITS, all reported in the response rather than left to be discovered. It compares USER principals only, so a revocation that runs through a tag or group can show a clean diff, and an empty result is never proof a change is safe. Posture DEFINITION changes ARE detected: posture names are resolved to their rules, so tightening `posture:corp` shows as a change -- except when a preview omits the definitions map, where it falls back to comparing names. It costs two preview requests per user, so it checks the first 25 by default and stops starting new users after 60 seconds (a user whose previews are already in flight still finishes); either way it sets `truncated`, reports how many were skipped, and says which limit stopped it. Users whose preview fails are listed in `failed` and excluded from the compared count -- a failure is never reported as lost access, and if nothing could be compared the call fails rather than returning an empty diff. A refused credential (a 401 that survives one retry, or a 403) stops the run early: comparisons already finished are kept, `stoppedOnAuthFailure` is set, and users not reached count as not checked.",
+      "LIMITS, all reported in the response rather than left to be discovered. It compares USER principals only, so a revocation that runs through a tag or group can show a clean diff, and an empty result is never proof a change is safe. Posture DEFINITION changes ARE detected: posture names are resolved to their rules, so tightening `posture:corp` shows as a change -- except when a preview omits the definitions map, where it falls back to comparing names. It costs two preview requests per user, so when it enumerates users itself it checks the first 25 by default (an explicit `principals` list is checked in full unless maxPrincipals is also passed) and stops starting new users after 60 seconds (a user whose previews are already in flight still finishes); either way it sets `truncated`, reports how many were skipped, and says which limit stopped it. Users whose preview fails are listed in `failed` and excluded from the compared count -- a failure is never reported as lost access, and if nothing could be compared the call fails rather than returning an empty diff. A refused credential (a 401 that survives one retry, or a 403) stops the run early: comparisons already finished are kept, `stoppedOnAuthFailure` is set, and users not reached count as not checked.",
     annotations: {
       title: "Diff ACL access",
       readOnlyHint: true,
@@ -437,7 +437,7 @@ export const aclTools = [
         .array(z.string().trim().min(1))
         .optional()
         .describe(
-          "Principals to check, as they appear in `loginName` from tailscale_list_users. That is often an email, but on a GitHub or SSO tailnet it is not (e.g. 'alice@github') -- pass the loginName verbatim rather than an address you assume. Omit to enumerate the tailnet's users automatically. Pass an explicit list to bound the request count, or to check specific users beyond the cap.",
+          "Principals to check, as they appear in `loginName` from tailscale_list_users. That is often an email, but on a GitHub or SSO tailnet it is not (e.g. 'alice@github') -- pass the loginName verbatim rather than an address you assume. Omit to enumerate the tailnet's users automatically. Pass an explicit list to bound the request count, or to check specific users beyond the default cap: an explicit list is checked in full unless maxPrincipals is also passed.",
         ),
       maxPrincipals: z
         .number()
@@ -445,7 +445,7 @@ export const aclTools = [
         .positive()
         .optional()
         .describe(
-          `Maximum users to check (default ${DEFAULT_PRINCIPAL_CAP}). Each costs two preview requests. Raising this on a large tailnet can be slow and may hit rate limits.`,
+          `Maximum users to check (default ${DEFAULT_PRINCIPAL_CAP} when users are enumerated automatically; no default cap on an explicit principals list). Each costs two preview requests. Raising this on a large tailnet can be slow and may hit rate limits.`,
         ),
     }),
     handler: async (input: { policy: string; principals?: string[]; maxPrincipals?: number }) => {
@@ -512,7 +512,11 @@ export const aclTools = [
         }
       }
 
-      const cap = input.maxPrincipals ?? DEFAULT_PRINCIPAL_CAP;
+      // The default cap bounds AUTO-ENUMERATION only. An explicit `principals`
+      // list is the caller's own bound -- the schema tells them to pass one to
+      // check users beyond the cap -- so it is checked in full unless they also
+      // pass maxPrincipals. The 60s time budget still applies either way.
+      const cap = input.maxPrincipals ?? (input.principals !== undefined ? principals.length : DEFAULT_PRINCIPAL_CAP);
       const checked = principals.slice(0, cap);
 
       const changed: Array<{ principal: string; lost: string[]; gained: string[] }> = [];

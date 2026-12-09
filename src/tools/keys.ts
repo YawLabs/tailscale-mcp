@@ -76,7 +76,9 @@ export const keyTools = [
       description: z
         .string()
         .optional()
-        .describe("Description for this key (max 50 chars, alphanumeric/hyphens/spaces)"),
+        .describe(
+          "Description for this key. Sanitized before sending, not rejected: '/' and '_' become '-', any other character that is not a letter, digit, space or hyphen is removed, repeated spaces collapse, and the result is truncated to 50 chars. Input that sanitizes to nothing is an error.",
+        ),
       // Auth key fields
       reusable: z
         .boolean()
@@ -246,7 +248,12 @@ export const keyTools = [
     },
     inputSchema: z.object({
       keyId: z.string().trim().min(1).describe("The key ID to update"),
-      description: z.string().optional().describe("Updated description (max 50 chars, alphanumeric/hyphens/spaces)"),
+      description: z
+        .string()
+        .optional()
+        .describe(
+          "Updated description. Sanitized before sending, not rejected: '/' and '_' become '-', any other character that is not a letter, digit, space or hyphen is removed, repeated spaces collapse, and the result is truncated to 50 chars. Input that sanitizes to nothing is an error.",
+        ),
       scopes: z.array(z.string()).optional().describe("(client/federated) Updated OAuth scopes"),
       tags: z.array(z.string()).optional().describe("Updated ACL tags (must start with 'tag:')"),
       issuer: z.string().optional().describe("(federated only) Updated OIDC issuer URL"),
@@ -306,7 +313,7 @@ export const keyTools = [
   {
     name: "tailscale_create_oauth_app",
     description:
-      "Create an OAuth App for device provisioning (Tailscale alpha). Lets a third-party application enroll a device into your tailnet via the authorization-code flow, after a user consents. Returns the app's client secret -- save it immediately, it cannot be retrieved again.\n\nSECURITY: the response body contains a long-lived credential verbatim. MCP clients commonly persist tool responses to logs and conversation transcripts; treat this response as sensitive.\n\nUse scope 'auth_keys:create:once' (one auth key per authorization, no refresh token) -- the scope Tailscale's device-provisioning guide documents. The API reference's example shows 'auth_keys:create'; this tool does not restrict the value. Distinct from the create-key tool with keyType='client', which mints a machine-to-machine OAuth client instead.",
+      "Create an OAuth App for device provisioning (Tailscale alpha). Lets a third-party application enroll a device into your tailnet via the authorization-code flow, after a user consents. Returns the app's client secret -- save it immediately, it cannot be retrieved again.\n\nSECURITY: the response body contains a long-lived credential verbatim. MCP clients commonly persist tool responses to logs and conversation transcripts; treat this response as sensitive.\n\nUse scope 'auth_keys:create:once' (one auth key per authorization, no refresh token) -- the scope Tailscale's device-provisioning guide documents. The API reference's example shows 'auth_keys:create'; this tool does not restrict the value. Distinct from the create-key tool with keyType='client', which mints a machine-to-machine OAuth client instead.\n\nVERIFY: the redirect-URI wire field name this tool sends is not verified upstream, so the API may accept the call but store no redirect URIs. After creating, read the app back with the get-OAuth-app tool and confirm its redirect URIs were stored.",
     annotations: {
       title: "Create OAuth app",
       readOnlyHint: false,
@@ -315,7 +322,7 @@ export const keyTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      name: z.string().min(1).describe("Human-readable name for the OAuth app, shown on the consent screen"),
+      name: z.string().trim().min(1).describe("Human-readable name for the OAuth app, shown on the consent screen"),
       redirectUris: z
         .array(z.url())
         .min(1)
@@ -343,6 +350,12 @@ export const keyTools = [
         scopes: input.scopes,
       };
       if (input.allowedNodeAttributes !== undefined) body.allowedNodeAttributes = input.allowedNodeAttributes;
+      // The `redirectUris` wire key is NOT verified upstream: the OpenAPI spec
+      // names it `redirectURIs` while Tailscale's KB documents `redirectUris`.
+      // The failure that matters is a 200 that stores an EMPTY redirect list,
+      // which is why the description tells the caller to read the app back.
+      // Tracked as finding C9, gated on the live probe P10-C9-oauth-app-casing
+      // (scripts/lib/probe-plans/p10-c9-oauth-app-casing.mjs).
       return apiPost(`/tailnet/${getTailnet()}/oauth-apps`, body);
     },
   },
@@ -395,13 +408,12 @@ export const keyTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      // `.trim().min(1)` rather than the bare `.min(1)` on
-      // tailscale_get_oauth_app's appId, for the reason tailnets.ts spells out
-      // on tailscale_delete_tailnet: a bare min(1) accepts " ", which encPath
-      // then sends as the literal segment "%20". On a read that costs a wasted
-      // round-trip; on an irreversible revoke it returns a 404 that reads like
-      // the app is already gone. Trimming at the schema makes it a validation
-      // error instead.
+      // `.trim().min(1)`, matching tailscale_get_oauth_app's appId, for the
+      // reason tailnets.ts spells out on tailscale_delete_tailnet: a bare
+      // min(1) accepts " ", which encPath then sends as the literal segment
+      // "%20". On an irreversible revoke that returns a 404 that reads like the
+      // app is already gone. Trimming at the schema makes it a validation error
+      // instead.
       appId: z.string().trim().min(1).describe("The OAuth app ID to delete (see tailscale_list_oauth_apps)"),
     }),
     handler: async (input: { appId: string }) => {
