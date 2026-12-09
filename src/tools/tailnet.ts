@@ -52,17 +52,11 @@ export const tailnetTools = [
         .optional()
         .describe("Which user roles can join external tailnets"),
       networkFlowLoggingOn: z.boolean().optional().describe("Whether network flow logging is enabled"),
-      regionalRoutingOn: z
-        .boolean()
-        .optional()
-        .describe(
-          "Legacy: whether regional routing is enabled. Tailscale's API now documents this as read-only and prefers routeSelection; it cannot be sent together with routeSelection.",
-        ),
       routeSelection: z
         .enum(ROUTE_SELECTIONS)
         .optional()
         .describe(
-          "Route selection algorithm: 'active-passive-failover' (formerly \"Failover\"), 'regional-routing', 'regional-routing-failover' (regional routing with in-region failover) or 'magicroute'. Supersedes regionalRoutingOn; do not send both.",
+          "Route selection algorithm: 'active-passive-failover' (formerly \"Failover\"), 'regional-routing', 'regional-routing-failover' (regional routing with in-region failover) or 'magicroute'. Replaces the legacy regional-routing on/off switch.",
         ),
       postureIdentityCollectionOn: z.boolean().optional().describe("Whether posture identity collection is enabled"),
       httpsEnabled: z
@@ -89,7 +83,6 @@ export const tailnetTools = [
       usersApprovalOn?: boolean;
       usersRoleAllowedToJoinExternalTailnets?: "none" | "admin" | "member";
       networkFlowLoggingOn?: boolean;
-      regionalRoutingOn?: boolean;
       routeSelection?: (typeof ROUTE_SELECTIONS)[number];
       postureIdentityCollectionOn?: boolean;
       httpsEnabled?: boolean;
@@ -97,13 +90,6 @@ export const tailnetTools = [
       aclsExternalLink?: string;
       adminConsoleSessionTimeoutMinutes?: number;
     }) => {
-      // The API refuses a PATCH that carries both: routeSelection replaced the
-      // regionalRoutingOn boolean, which is now read-only in the spec.
-      if (input.regionalRoutingOn !== undefined && input.routeSelection !== undefined) {
-        throw new Error(
-          "Send routeSelection or regionalRoutingOn, not both. routeSelection supersedes regionalRoutingOn (e.g. routeSelection 'regional-routing').",
-        );
-      }
       const body: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(input)) {
         if (value !== undefined) body[key] = value;
