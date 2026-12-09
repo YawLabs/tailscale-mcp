@@ -174,9 +174,11 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 // on SOME inputs is destructive: set_devices_authorized (authorized:false) and
 // batch_update_posture_attributes (a null config deletes that attribute, on
 // every device named -- the bulk form of delete_device_posture_attribute).
-// update_service and update_key PUT sparse bodies whose replace semantics are
-// still open upstream (findings C3 / C5); they stay out until those probes say
-// whether an omitted field is cleared.
+// update_service PUTs a sparse body whose replace semantics are still open
+// upstream (finding C3); it is treated as an overwrite until that probe says an
+// omitted field is preserved. update_key (finding C5) stays out for now.
+// set_log_stream_config overwrites the destination and its credentials, and
+// rotate_webhook_secret irreversibly invalidates the old secret, so both are in.
 //
 // tailscale_set_contacts (tailnet.ts) reads like a replace-all and is not one:
 // it filters to the contact types the caller actually supplied and PATCHes each
@@ -210,6 +212,7 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_delete_tailnet",
   // webhooks
   "tailscale_delete_webhook",
+  "tailscale_rotate_webhook_secret",
   // posture
   "tailscale_delete_posture_integration",
   // invites
@@ -217,8 +220,10 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_delete_user_invite",
   // services
   "tailscale_delete_service",
+  "tailscale_update_service",
   // log-streaming
   "tailscale_delete_log_stream_config",
+  "tailscale_set_log_stream_config",
 ]);
 
 // The leading word of a tool name: "tailscale_delete_device" -> "delete".

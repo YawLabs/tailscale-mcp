@@ -269,7 +269,9 @@ export const webhookTools = [
     annotations: {
       title: "Rotate webhook secret",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Irreversibly invalidates the old secret: every receiver verifying with
+      // it starts rejecting deliveries until it is given the new one.
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: true,
     },

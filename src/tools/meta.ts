@@ -139,10 +139,18 @@ function explainNotLoaded(group: string, state: CatalogState): { reason: string;
       toEnable: loadFilterRemedy(group, state),
     };
   }
-  // No load filter is set and the group still did not register. Unreachable with
-  // today's registry (local-cli is the only conditional group and is handled above),
-  // so say so rather than inventing a remedy that would send the operator chasing a
-  // variable they never set.
+  // No load filter excluded the group, yet nothing from it registered. A group
+  // made ONLY of write tools ends up here when the write gate (TAILSCALE_READONLY
+  // or TAILSCALE_WRITE_GROUPS) withheld every one of them -- the group loaded
+  // and the gate emptied it -- so that is the real cause and its remedy is the
+  // gate's, not a bug report.
+  const groupTools = state.fullRegistry[group] ?? [];
+  if (groupTools.length > 0 && groupTools.every((t) => t.annotations.readOnlyHint !== true)) {
+    return explainWritesWithheld(group, state);
+  }
+  // Otherwise unreachable with today's registry (local-cli is the only
+  // conditional group and is handled above), so say so rather than inventing a
+  // remedy that would send the operator chasing a variable they never set.
   return {
     reason: "this group did not register, and no load filter is configured to explain why",
     toEnable:

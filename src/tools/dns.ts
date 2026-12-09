@@ -193,7 +193,7 @@ export const dnsTools = [
   {
     name: "tailscale_set_dns_configuration",
     description:
-      "Set the unified DNS configuration for your tailnet in a single call. Replaces all DNS settings (nameservers, search paths, split DNS, MagicDNS preference). This is a replace-all endpoint: pass every top-level field you want to keep, because a field you omit may be cleared rather than left alone.",
+      "Set the unified DNS configuration for your tailnet in a single call. Replaces all DNS settings (nameservers, search paths, split DNS, MagicDNS preference). This is a replace-all endpoint: pass every top-level field you want to keep, because a field you omit may be cleared rather than left alone.\n\nWARNING: the wire field names this tool sends (dns, splitDns, magicDNS) are NOT verified against the live API and may not be the names it defines. If the API ignores them, a successful call could write an EMPTY configuration and wipe the tailnet's DNS settings. Always read the result back with the get-DNS-configuration tool after calling this tool.",
     annotations: {
       title: "Set DNS configuration (unified)",
       readOnlyHint: false,
@@ -219,6 +219,14 @@ export const dnsTools = [
     // warns the caller it MAY be cleared rather than promising a merge -- the
     // safe reading of a replace-all endpoint -- because claiming preservation we
     // have not observed is how a silent wipe gets shipped.
+    //
+    // UNVERIFIED (finding C2, probe P4c --
+    // scripts/lib/probe-plans/p4c-dns-config-current-shape.mjs): the body keys
+    // `dns` / `splitDns` / `magicDNS` may not be keys the API defines (only
+    // `searchPaths` is confirmed). If the server decodes into its config struct
+    // and the unknown keys bind to nothing, a 200 here writes an EMPTY config
+    // over live DNS. The description tells the caller to read back with
+    // tailscale_get_dns_configuration until P4c settles the wire names.
     handler: async (input: {
       dns?: string[];
       searchPaths?: string[];

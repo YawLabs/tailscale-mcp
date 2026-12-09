@@ -91,10 +91,10 @@ export const inviteTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      inviteId: z.string().trim().min(1).describe("The device invite ID to delete"),
       // `.trim().min(1)`, not a bare string: a whitespace-only inviteId encodes
       // to "%20" and this irreversible delete returns a 404 that reads like the
       // invite is already gone (rationale: tailnets.ts delete_tailnet).
+      inviteId: z.string().trim().min(1).describe("The device invite ID to delete"),
     }),
     handler: async (input: { inviteId: string }) => {
       return apiDelete(`/device-invites/${encPath(input.inviteId)}`);
@@ -112,7 +112,9 @@ export const inviteTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      invite: z.string().describe("The device invite URL or invite code"),
+      // Trimmed: a URL or code pasted with a trailing newline or space would
+      // otherwise be sent verbatim and rejected as an unknown invite.
+      invite: z.string().trim().min(1).describe("The device invite URL or invite code"),
     }),
     handler: async (input: { invite: string }) => {
       return apiPost("/device-invites/-/accept", { invite: input.invite });
@@ -195,10 +197,10 @@ export const inviteTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      inviteId: z.string().trim().min(1).describe("The user invite ID to delete"),
       // `.trim().min(1)`, not a bare string: a whitespace-only inviteId encodes
       // to "%20" and this irreversible delete returns a 404 that reads like the
       // invite is already gone (rationale: tailnets.ts delete_tailnet).
+      inviteId: z.string().trim().min(1).describe("The user invite ID to delete"),
     }),
     handler: async (input: { inviteId: string }) => {
       return apiDelete(`/user-invites/${encPath(input.inviteId)}`);

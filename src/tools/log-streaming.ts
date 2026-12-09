@@ -76,7 +76,9 @@ export const logStreamingTools = [
     annotations: {
       title: "Set log stream config",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Overwrites the existing stream config for this log type: the previous
+      // destination and its credentials are gone once this succeeds.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },
@@ -314,7 +316,7 @@ export const logStreamingTools = [
       // `.trim().min(1)`: it is a URL path segment (aws-external-id/{id}/...),
       // like every other id here (rationale: tailnets.ts delete_tailnet).
       externalId: z.string().trim().min(1).describe("The AWS external ID to validate"),
-      roleArn: z.string().describe("The AWS IAM role ARN to validate against"),
+      roleArn: z.string().trim().min(1).describe("The AWS IAM role ARN to validate against"),
     }),
     handler: async (input: { externalId: string; roleArn: string }) => {
       return apiPost(
