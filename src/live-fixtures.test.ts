@@ -1868,6 +1868,21 @@ describe("probe egress guard", () => {
     );
   });
 
+  it("refuses a malformed percent-escape through block(), so the refusal is counted", async () => {
+    // decodeURIComponent threw a raw URIError here, which never reached
+    // blockedRequests -- so the runner's egress-blocked stop never fired.
+    const eg = await makeGuard();
+    assert.equal(
+      refusalCode(() => eg.check("https://api.tailscale.com/api/v2/tailnet/%E0%A4%A/devices", "GET", "Basic x")),
+      "egress-bad-path",
+    );
+    assert.equal(
+      refusalCode(() => eg.check("https://api.tailscale.com/api/v2/webhooks/%ZZ", "GET", "Basic x")),
+      "egress-bad-path",
+    );
+    assert.equal(eg.blockedRequests.length, 2);
+  });
+
   it('refuses "/tailnet/-/" outright unless a probe declared the discriminator', async () => {
     const eg = await makeGuard();
     assert.equal(
@@ -2489,9 +2504,18 @@ describe("live-probe dry run", () => {
       // it greps the fixtures for, before printing "clean".
       writeFileSync(path, "{ not json", "utf-8");
       await assert.rejects(
-        main(["list", `--state-dir=${dir}`], { env: probeEnv(), log: () => {} }),
+        main(["cleanup", `--state-dir=${dir}`], { env: probeEnv(), log: () => {} }),
         (err: { code?: string }) => err.code === "unreadable-state",
       );
+      // `list` reads nothing from the file, so it reports the problem and still
+      // prints the plans rather than failing outright.
+      const listed: string[] = [];
+      assert.equal(
+        await main(["list", `--state-dir=${dir}`], { env: probeEnv(), log: (l: string) => listed.push(l) }),
+        0,
+      );
+      assert.match(listed.join("\n"), /NOTE: \[unreadable-state\]/);
+      assert.match(listed.join("\n"), /P10-C9-oauth-app-casing/);
       // A BOM from a hand edit in a Windows editor is one way to get there, and
       // it is the one that should just work.
       // Built by code point, never typed as a literal: an editor or formatter
@@ -2668,8 +2692,8 @@ describe("live-probe dry run", () => {
   it("G0 refuses --execute through an injected env, because api.ts reads process.env", async () => {
     // THE interlock the harness rests on, and the one shape that could have
     // escaped it. `main(argv, { env })` strips the object it is HANDED, but
-    // getAuthConfig reads process.env.TAILSCALE_API_KEY directly (api.ts:58-63)
-    // and getTailnet defaults the tailnet to "-" from process.env (api.ts:231).
+    // getAuthConfig (api.ts) reads process.env.TAILSCALE_API_KEY directly and
+    // getTailnet (api.ts) defaults the tailnet to "-" from process.env.
     // So through this entry point the probe credential would go into a synthetic
     // object api.ts never looks at, the operator's real key would authenticate
     // every request, and assertCredentialIsolation would be comparing against a
@@ -2807,6 +2831,43 @@ describe("live-probe dry run", () => {
     }
   });
 
+  it("scrub-check looks for the P7 webhook sinks verbatim", async () => {
+    const { main } = await loadHarness("scripts/live-probe.mjs");
+    const tmp = mkdtempSync(resolve(tmpdir(), "yaw-scrub-sink-"));
+    try {
+      const sink = "https://hooks.example.org/yaw-probe/PLANTED";
+      plantFixture(join(tmp, "P7-C4-webhook-patch"), "02-seed-leak.json", {
+        probeId: "P7-C4-webhook-patch",
+        step: 2,
+        arm: "seed",
+        provenance: goodProvenance(),
+        response: { status: 200, body: { endpointUrl: sink } },
+      });
+      const lines: string[] = [];
+      assert.equal(
+        await main(["scrub-check"], {
+          env: probeEnv({ TS_PROBE_FIXTURE_ROOT: tmp, TS_PROBE_SINK_A: sink }),
+          log: (l: string) => lines.push(l),
+        }),
+        1,
+      );
+      assert.match(lines.join("\n"), /LEAK .* contains TS_PROBE_SINK_A/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("--help prints the usage, which names --help and --with-optional", async () => {
+    const { main, parseArgs } = await loadHarness("scripts/live-probe.mjs");
+    const lines: string[] = [];
+    assert.equal(await main(["--help"], { env: probeEnv(), log: (l: string) => lines.push(l) }), 0);
+    const text = lines.join("\n");
+    assert.match(text, /--help\s+Print this text/);
+    assert.match(text, /--with-optional/);
+    assert.equal(parseArgs(["run", "P8-C5-key-put", "--with-optional"]).flags["with-optional"], true);
+    assert.deepEqual(parseArgs(["run", "--with-optional=yes"]).badOptions, ["--with-optional=yes"]);
+  });
+
   it("scrub-check does not call a target record's own client secret a leak", async () => {
     const { main } = await loadHarness("scripts/live-probe.mjs");
     const dir = mkdtempSync(resolve(tmpdir(), "yaw-scrub-state-"));
@@ -2884,9 +2945,11 @@ describe("live-probe dry run", () => {
           timeout: 120_000,
           // A deliberately hostile environment: the ambient credentials the
           // owner's shell really does export. The harness must strip them and
-          // still send nothing.
+          // still send nothing. Every ambient TS_PROBE_* is dropped first: a
+          // contributor's own TS_PROBE_OPENAPI or TS_PROBE_STATE_DIR would
+          // otherwise decide whether this passes on their machine.
           env: {
-            ...process.env,
+            ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^TS_PROBE_/i.test(name))),
             TAILSCALE_API_KEY: "tskey-api-AMBIENT-NOT-REAL",
             TAILSCALE_TAILNET: "real.example.com",
             TS_PROBE_FORBIDDEN_TAILNETS: "real.example.com",
@@ -3399,6 +3462,145 @@ describe("cleanup journal and step execution", () => {
     assert.doesNotMatch(await run("/api/v2/tailnet/{tailnet}/services/svc%3Ayaw-probe-c3"), /NOTE/);
     assert.match(await run("/api/v2/tailnet/{tailnet}/services/svc:yaw-probe-c3"), /NOTE: the handler emitted/);
   });
+
+  it("a journal sweep replays this run's undos only, never an earlier run's", async () => {
+    const { executeStep } = await loadHarness("scripts/live-probe.mjs");
+    const { ctx, calls, log } = makeCtx(() => ({ ok: true, status: 200, data: { id: "mine" } }));
+    Object.assign(ctx, { runId: "run-2" });
+    const earlier = (runId: string | undefined, id: string) => ({
+      kind: "undo",
+      probeId: "P8-C5-key-put",
+      ...(runId === undefined ? {} : { runId }),
+      step: 1,
+      at: "2026-01-01T00:00:00.000Z",
+      done: false,
+      needsManualSweep: false,
+      undo: { id, method: "DELETE", path: `/tailnet/probe-1/keys/${id}`, body: null },
+    });
+    ctx.state.journal.push(earlier("run-1", "kept-from-run-1"), earlier(undefined, "kept-unstamped"));
+    const plan = { probeId: "P8-C5-key-put", cleanup: "sweep" };
+    await executeStep(
+      plan,
+      {
+        n: 1,
+        arm: "seed",
+        method: "POST",
+        path: "/tailnet/{T}/keys",
+        body: {},
+        registers: "id",
+        idKey: "K",
+        undo: { method: "DELETE", path: "/tailnet/{T}/keys/{id}" },
+      },
+      ctx,
+      log,
+    );
+    assert.equal(ctx.state.journal.at(-1)?.runId, "run-2", "the undo was not stamped with its run");
+    await executeStep(
+      plan,
+      { n: 17, arm: "cleanup", method: "DELETE", path: "/tailnet/{T}/keys/{id}", sweep: "journal" },
+      ctx,
+      log,
+    );
+    assert.deepEqual(calls, ["POST /tailnet/probe-1/keys", "DELETE /tailnet/probe-1/keys/mine"]);
+  });
+
+  it("an optional step is skipped unless --with-optional was passed", async () => {
+    const { executeStep } = await loadHarness("scripts/live-probe.mjs");
+    const step = { n: 9, arm: "observe", method: "GET", path: "/tailnet/{T}/devices", body: null, optional: true };
+    const off = makeCtx(() => ({ ok: true, status: 200, data: {} }));
+    await executeStep({ probeId: "P10" }, step, off.ctx, off.log);
+    assert.deepEqual(off.calls, []);
+    assert.match(off.lines.join("\n"), /\[9\] SKIPPED -- it is optional and --with-optional was not passed/);
+    const on = makeCtx(() => ({ ok: true, status: 200, data: {} }));
+    Object.assign(on.ctx, { flags: { "with-optional": true } });
+    await executeStep({ probeId: "P10" }, step, on.ctx, on.log);
+    assert.deepEqual(on.calls, ["GET /tailnet/probe-1/devices"]);
+  });
+
+  it("a response carrying only nested ids binds nothing", async () => {
+    // `created[0] ?? ids[0]` bound an owner record's id when the response had
+    // no own id, and the steps after it addressed an object the run never made.
+    const { executeStep } = await loadHarness("scripts/live-probe.mjs");
+    const { ctx, lines, log } = makeCtx(() => ({ ok: true, status: 200, data: { owner: { id: "foreign" } } }));
+    ctx.ids.id = "earlier";
+    const create = { n: 3, arm: "current", method: "POST", path: "/tailnet/{T}/oauth-apps", body: {}, registers: "id" };
+    await executeStep({ probeId: "P10" }, create, ctx, log);
+    assert.equal(ctx.ids.id, undefined);
+    assert.match(lines.join("\n"), /only nested ids/);
+  });
+
+  it("a skipped cleanup step after a write prints RESIDUE and journals a manual sweep", async () => {
+    const { runPlanSteps, journalWork } = await loadHarness("scripts/live-probe.mjs");
+    const plan = { probeId: "P5-C25-split-dns-null", cleanup: "GET must show no c25.yaw-probe.example.com key" };
+    const seed = {
+      n: 2,
+      arm: "seed",
+      method: "PATCH",
+      path: "/tailnet/{T}/dns/split-dns",
+      body: { "c25.yaw-probe.example.com": ["10.0.0.1"] },
+    };
+    const restore = {
+      n: 11,
+      arm: "cleanup",
+      method: "PUT",
+      path: "/tailnet/{T}/dns/split-dns",
+      bodyFromStep: 1,
+      requires: { attestedTarget: true },
+    };
+    const wrote = makeCtx(() => ({ ok: true, status: 200, data: {} }));
+    await runPlanSteps(plan, [seed, restore], wrote.ctx, wrote.log);
+    assert.match(wrote.lines.join("\n"), /\[11\] RESIDUE -- .*c25\.yaw-probe\.example\.com/);
+    const manual = journalWork(wrote.ctx.state.journal).manual;
+    assert.equal(manual.length, 1);
+    assert.match(String(manual[0].residue), /c25\.yaw-probe\.example\.com/);
+
+    // Nothing written, nothing left behind: the skip stays quiet.
+    const idle = makeCtx(() => ({ ok: true, status: 200, data: {} }));
+    await runPlanSteps(plan, [restore], idle.ctx, idle.log);
+    assert.doesNotMatch(idle.lines.join("\n"), /RESIDUE/);
+    assert.deepEqual(idle.ctx.state.journal, []);
+  });
+
+  it("P10's update arm addresses app B even when step 7's create is refused as expected", async () => {
+    const { runPlanSteps } = await loadHarness("scripts/live-probe.mjs");
+    const { findPlan } = await loadHarness("scripts/lib/probe-plans/index.mjs");
+    const plan = findPlan("P10-C9-oauth-app-casing");
+    const steps = plan.steps({});
+    const byN = (n: number) => steps.find((step: { n: number }) => step.n === n);
+    assert.equal(byN(1).abortUnlessStatus, 404, "the precheck must stop the plan on anything but a 404");
+    assert.equal(byN(5).idKey, "B");
+    assert.equal(byN(8).optional, undefined, "PR34 needs step 8's answer, so it is not opt-in");
+    assert.ok(
+      plan.allowedRequests.every((entry: { query?: unknown }) => Array.isArray(entry.query)),
+      "an allowlist entry built inline, without put()/get(), has no `query`",
+    );
+    const { ctx, calls, log } = makeCtx((method, _path, body) => {
+      if (method !== "POST") return { ok: true, status: 200, data: {} };
+      return (body as { name?: string }).name === "yaw-probe-c9-c"
+        ? { ok: false, status: 400, error: "redirect URI must be https" }
+        : { ok: true, status: 200, data: { id: "app-B" } };
+    });
+    await runPlanSteps(
+      plan,
+      steps.filter((step: { n: number }) => [5, 7, 8, 9].includes(step.n)),
+      ctx,
+      log,
+    );
+    assert.deepEqual(calls.slice(2), [
+      "PUT /tailnet/probe-1/oauth-apps/app-B",
+      "GET /tailnet/probe-1/oauth-apps/app-B",
+    ]);
+  });
+
+  it("P8's federated arm trusts a subject under an org we control, and only on an attested target", async () => {
+    const { findPlan } = await loadHarness("scripts/lib/probe-plans/index.mjs");
+    const fed = findPlan("P8-C5-key-put")
+      .steps({})
+      .find((step: { body?: { keyType?: string } }) => step.body?.keyType === "federated");
+    assert.match(fed.body.subject, /^repo:YawLabs\//);
+    assert.equal(fed.tool.input.subject, fed.body.subject);
+    assert.equal(fed.requires?.attestedTarget, true);
+  });
 });
 
 describe("recorder output against the fixture gate", () => {
@@ -3467,6 +3669,55 @@ describe("recorder output against the fixture gate", () => {
     } finally {
       globalThis.fetch = original;
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("the webhook sinks and the fixture's tool input are scrubbed like everything else", async () => {
+    const { createRecorder, scrubString } = await loadHarness("scripts/lib/probe-recorder.mjs");
+    const sink = "https://hooks.example.org/yaw-probe/a";
+    assert.equal(scrubString(`POST ${sink} now`, { literals: [[sink, "{sinkA}"]] }), "POST {sinkA} now");
+    const original = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ endpointId: "w1", endpointUrl: sink }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch;
+      const recorder = createRecorder({
+        guard: { check: () => {}, setContext: () => {} },
+        tailnetId: "probe-1",
+        literals: [[sink, "{sinkA}"]],
+        targetKind: "api-only",
+        credentialKind: "oauth",
+        pinnedBuildVersion: "0.20.2",
+        countsOnly: false,
+        paceMs: 0,
+      });
+      recorder.install();
+      recorder.setContext({ probeId: "P7-C4-webhook-patch", step: 2, arm: "current", derive: null });
+      try {
+        await globalThis.fetch("https://api.tailscale.com/api/v2/tailnet/probe-1/webhooks", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ endpointUrl: sink }),
+        });
+      } finally {
+        recorder.uninstall();
+      }
+      const fixture = recorder.buildFixture({
+        probeId: "P7-C4-webhook-patch",
+        step: 2,
+        arm: "current",
+        tool: { name: "tailscale_create_webhook", input: { endpointUrl: sink, note: "for probe-1" } },
+        envelope: { ok: true, status: 200, data: { endpointUrl: sink } },
+        note: null,
+      });
+      assert.ok(!JSON.stringify(fixture).includes("hooks.example.org"), "a sink URL reached the fixture");
+      const tool = fixture.tool as { input: { endpointUrl: string; note: string } };
+      assert.equal(tool.input.endpointUrl, "{sinkA}");
+      assert.equal(tool.input.note, "for {tailnet}");
+    } finally {
+      globalThis.fetch = original;
     }
   });
 

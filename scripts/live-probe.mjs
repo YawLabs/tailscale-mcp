@@ -60,6 +60,7 @@
  * empty on purpose.
  */
 
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -73,6 +74,7 @@ import {
   assertEnvClean,
   assertExecuteAllowed,
   assertExplicitTarget,
+  assertForbiddenListNonEmpty,
   assertPreflightReads,
   assertProvenance,
   assertSafetyClassWiring,
@@ -137,6 +139,9 @@ Options:
   --destroy-tailnet=<id>          Typed confirmation for teardown. Must equal TS_PROBE_TAILNET_ID byte for byte.
   --state-dir=<path>              Override the state directory (default: outside the repo, see defaultStateDir).
   --ack-manual                    cleanup only: mark the journal's manual-sweep entries as swept by hand. Sends nothing.
+  --with-optional                 run only: also send the steps a plan marks optional. Without it they are skipped,
+                                  and the skip is printed.
+  --help                          Print this text.
 
 Environment (TS_PROBE_* only -- every TAILSCALE_* name is deleted at startup):
   TS_PROBE_TAILNET_ID             The explicit target tailnet id. "-" is refused.
@@ -172,6 +177,7 @@ const KNOWN_OPTIONS = {
   help: "switch",
   "allow-real-readonly": "switch",
   "ack-manual": "switch",
+  "with-optional": "switch",
   "allow-real-reversible": "value",
   "confirm-tailnet": "value",
   "destroy-tailnet": "value",
@@ -479,7 +485,7 @@ function dryRunPlan(plan, ctx, log) {
   const steps = plan.steps(ctx);
   for (const step of steps) {
     const tags = [];
-    if (step.optional) tags.push("optional");
+    if (step.optional) tags.push("optional: sent only with --with-optional");
     if (step.requires?.attestedTarget) tags.push("attested target only");
     if (step.requires?.targetKind) tags.push(`target ${step.requires.targetKind} only`);
     if (step.requires?.flag) tags.push(`needs --${step.requires.flag}`);
@@ -734,7 +740,13 @@ export function planSeedsDeviceWrites(plan, ctx) {
 
 function skipReason(step, ctx) {
   if (step.requires?.attestedTarget && !ctx.targetIsAttested) {
-    return "the target is not attested as disposable, and this step is a replace-all write";
+    return "the target is not attested as disposable, and this step runs only on one that is";
+  }
+  // `optional` used to be a dry-run label and nothing else, so an "optional"
+  // step was sent on every run. It is opt-in now: a reviewer approving a run
+  // without --with-optional approves the plan minus these lines.
+  if (step.optional === true && ctx.flags?.["with-optional"] !== true) {
+    return "it is optional and --with-optional was not passed";
   }
   // G6's GET-only drop. The egress guard refuses the request anyway, but a
   // refusal stops the whole run; a step the harness knows it must not send is
@@ -842,9 +854,18 @@ async function runSweep(plan, step, ctx, log) {
   // Every replayable undo, not only an id-addressed one: P6's DELETE of a
   // named service and P9's POST that empties the search paths are fully
   // resolved paths with no id, and filtering on `undo.id` dropped them.
-  const pending = journalWork(ctx.state.journal).replayable.filter((entry) => entry.probeId === plan.probeId);
+  //
+  // And only THIS run's: filtered on probeId alone, a sweep also replayed the
+  // open undos an EARLIER run of the same probe left behind -- objects the
+  // operator may have chosen to keep for inspection, and requests this run's
+  // review never listed. Those stay for `cleanup --execute`, which is the
+  // command that replays a journal across runs. An undo with no runId (written
+  // before runs were stamped) is never this run's.
+  const pending = journalWork(ctx.state.journal).replayable.filter(
+    (entry) => entry.probeId === plan.probeId && entry.runId != null && entry.runId === ctx.runId,
+  );
   if (pending.length === 0) {
-    log(`    [${step.n}] SWEEP -- nothing was created by this probe, so there is nothing to undo`);
+    log(`    [${step.n}] SWEEP -- nothing was created by this probe in this run, so there is nothing to undo`);
     return { swept: 0 };
   }
   let index = 0;
@@ -968,6 +989,7 @@ export async function executeStep(plan, step, ctx, log) {
       ctx.mintAttempted = true;
     }
     log(`    [${step.n}] SKIPPED -- ${skip}`);
+    if (step.arm === "cleanup" && step.sweep !== "journal") journalSkippedCleanup(plan, step, ctx, skip, log);
     return { skipped: skip };
   }
 
@@ -1045,6 +1067,7 @@ export async function executeStep(plan, step, ctx, log) {
   const crumb = step.undo
     ? journalBreadcrumb(ctx.statePath, ctx.state, {
         probeId: plan.probeId,
+        runId: ctx.runId ?? null,
         step: step.n,
         aboutToSend: `${step.method} ${path}`,
         sweep: plan.cleanup,
@@ -1127,6 +1150,11 @@ export async function executeStep(plan, step, ctx, log) {
     if (err instanceof ProbeRefusal) throw err;
     envelope = { ok: false, status: 0, error: String(err instanceof Error ? err.message : err) };
   }
+  // A write that got past the egress guard may have changed the target, which
+  // is what makes a later SKIPPED cleanup step worth shouting about.
+  if (!step.form && step.method !== "GET" && (ctx.guard.blockedRequests?.length ?? 0) === blockedBefore) {
+    ctx.planWrote = true;
+  }
 
   // Register every id this response handed back, so a later non-tailnet-scoped
   // path is allowed to name it -- and nothing else.
@@ -1144,24 +1172,31 @@ export async function executeStep(plan, step, ctx, log) {
   if (ctx.seededDeviceWrites && assertSeededDeviceIsProbeNode(responseBody, ctx.ids.deviceId)) {
     ctx.seededDeviceResolved = true;
   }
-  // Refuse an ambiguous register BEFORE the binding below picks one: the bind
-  // draws from `created`, falling back to every collected id when none of the
-  // response's ids are a created object's own. Either source with more than
-  // one candidate would silently bind an arbitrary one -- a later step then
+  // Refuse an ambiguous register BEFORE the binding below picks one: more than
+  // one created id would silently bind an arbitrary one -- a later step then
   // names the wrong object and the probe measures something other than its
   // plan. One candidate or none only.
-  const bindCandidates = created.length > 0 ? created : ids;
-  if (step.registers === "id" && bindCandidates.length > 1) {
+  if (step.registers === "id" && created.length > 1) {
     throw new ProbeRefusal(
       "ambiguous-register",
-      `Probe ${plan.probeId} step ${step.n} declares registers: "id" but the response returned ${bindCandidates.length} candidate ids; ` +
+      `Probe ${plan.probeId} step ${step.n} declares registers: "id" but the response returned ${created.length} candidate ids; ` +
         "the plan must disambiguate before any of them can be bound.",
     );
   }
-  if (step.registers === "id" && ids.length > 0) {
+  if (step.registers === "id" && created.length === 1) {
     // `idKey` is the placeholder later steps write: P7's {W}, P8's {K}/{A}/{F}.
-    ctx.ids[step.idKey ?? "id"] = created[0] ?? ids[0];
+    ctx.ids[step.idKey ?? "id"] = created[0];
   } else {
+    // Only a created object's OWN id is ever bound. The fallback to any
+    // collected id used to bind a NESTED one -- an owner record, a referenced
+    // device -- when the response carried no own id, and the steps after it
+    // then wrote to an object this run did not create.
+    if (step.registers === "id" && ids.length > 0) {
+      log(
+        `    [${step.n}] NOTE: the response carried only nested ids (${ids.length}), none of them the created ` +
+          "object's own, so nothing is bound and the steps that depend on it are skipped.",
+      );
+    }
     // No id came back, so the key must not keep an EARLIER step's id: P10
     // reuses {id} for each app it creates, and a failed second create left
     // the first app's id bound, so the steps after it read and wrote app A
@@ -1273,6 +1308,9 @@ function journalStepUndo(plan, step, ctx, { envelope, created, blockedBefore, cr
       });
       journalUndo(ctx.statePath, ctx.state, {
         probeId: plan.probeId,
+        // Which invocation wrote it, so a plan's journal sweep replays only its
+        // own run's undos -- see runSweep.
+        runId: ctx.runId ?? null,
         step: step.n,
         undo: { id, method: step.undo.method, path: undoPath, body: step.undo.body ?? null },
         // Unresolved, so this cannot be replayed automatically. Say so in the
@@ -1282,6 +1320,35 @@ function journalStepUndo(plan, step, ctx, { envelope, created, blockedBefore, cr
     }
   }
   if (crumb) clearBreadcrumb(ctx.statePath, ctx.state, crumb);
+}
+
+/**
+ * A plan's own cleanup step was SKIPPED -- P5's step 11 restores the split-DNS
+ * baseline with a replace-all PUT and is attested-target only, so on a real
+ * tailnet it never runs. Whatever the earlier writes left behind is then on the
+ * target with no undo journalled for it: step 2 seeds a domain that only the
+ * arms under test (the behaviour in question) remove.
+ *
+ * Silence there read as a clean run. So, when this run has sent a write for
+ * the plan, say so loudly and journal a manual-sweep entry naming the plan's
+ * own cleanup text, which `cleanup` lists (and exits 1 on) until the operator
+ * has checked by hand and run `cleanup --ack-manual`.
+ */
+function journalSkippedCleanup(plan, step, ctx, why, log) {
+  if (ctx.planWrote !== true || !ctx.state?.journal) return;
+  const path = resolvePath(step.path, ctx.tailnetId, ctx.ids, { allowUnresolved: true });
+  log(
+    `    [${step.n}] RESIDUE -- this cleanup step was skipped (${why}) after the plan had written to the target. ` +
+      `What it would have removed may still be there. Check by hand: ${plan.cleanup}`,
+  );
+  journalUndo(ctx.statePath, ctx.state, {
+    probeId: plan.probeId,
+    runId: ctx.runId ?? null,
+    step: step.n,
+    undo: { id: null, method: step.method, path, body: null },
+    needsManualSweep: true,
+    residue: `cleanup step skipped (${why}); ${plan.cleanup}`,
+  });
 }
 
 /** Mark done every open undo of this probe whose request this cleanup step just sent. */
@@ -1363,9 +1430,9 @@ export function assertRunPreconditions(plan, ctx) {
 
   // Counts-only is a property of the TARGET, not of the plan: a tailnet this
   // harness did not provision holds the operator's data whichever probe reads
-  // it. As a per-plan opt-in it was declared by seven plans and not by the five
-  // -- P5, P6, P7, P8, P10 -- that --allow-real-reversible exists to permit on
-  // a real tailnet, so P5's baseline GET wrote the operator's entire split-DNS
+  // it. As a per-plan opt-in it was declared by seven plans and not by the
+  // seven safe-reversible-write plans -- P2, P3, P5, P6, P7, P8, P10 -- that
+  // --allow-real-reversible exists to permit on a real tailnet, so P5's baseline GET wrote the operator's entire split-DNS
   // map into a committed fixture while fixtures/live/README.md promised the
   // opposite. A plan can still ESCALATE: `countsOnly: true` (P1, P9, P15, P17)
   // stays counts-only even on a disposable tailnet, because a log, an audit
@@ -1418,6 +1485,87 @@ export function planRunPreconditions(plans, args, ctx) {
   }));
 }
 
+/* ---------------------------------------------------------- target setup -- */
+
+/**
+ * The setup every command that sends to the TARGET shares -- run, preflight,
+ * cleanup and teardown -- in one place. It used to be written out four times
+ * and had drifted: only `run` handed the recorder the forbidden list (so the
+ * other three could write a forbidden tailnet name into a fixture unscrubbed),
+ * only `run` isolated every probe secret rather than the one in use, and the
+ * missing-credential refusal said three different things.
+ *
+ * loadTargetBuild runs once per command: the credential, G0's isolation check,
+ * and the pinned build. armTarget runs once per credential set -- once per plan
+ * in `run` -- and returns a fresh egress guard and recorder over a cleared
+ * OAuth cache and a freshly applied, checked environment.
+ */
+async function loadTargetBuild(ctx) {
+  const credential = targetCredential(ctx.probeEnv);
+  if (!credential) {
+    throw new ProbeRefusal(
+      "no-credential",
+      ctx.probeEnv.targetKind === "human"
+        ? "TS_PROBE_API_KEY is unset. A human target needs the user-owned key -- invites require an inviting user."
+        : "TS_PROBE_OAUTH_CLIENT_ID / TS_PROBE_OAUTH_CLIENT_SECRET are unset. An API-only target is reached with its OWN client.",
+    );
+  }
+  // Every probe secret this environment carries, not just the one this command
+  // authenticates with: a mint credential is a credential, and "is this the
+  // ambient production key pasted into a probe slot?" is the same question
+  // whichever slot it was pasted into.
+  assertCredentialIsolation(
+    {
+      [credential.label]: credential.secret,
+      TS_PROBE_API_KEY: ctx.probeEnv.apiKey,
+      TS_PROBE_OAUTH_CLIENT_SECRET: ctx.probeEnv.oauthClientSecret,
+      TS_PROBE_CREATING_CLIENT_SECRET: ctx.probeEnv.creatingClientSecret,
+      TS_PROBE_DOWNSCOPE_CLIENT_SECRET: ctx.probeEnv.downscopeClientSecret,
+    },
+    ctx.ambient,
+  );
+  const pinned = resolvePinnedDist(ctx.env, { requirePin: true, repoRoot: REPO_ROOT });
+  const api = await loadPinnedApi(pinned);
+  return { credential, pinned, api };
+}
+
+/**
+ * The literal values the recorder replaces with a placeholder before anything
+ * reaches disk, beyond the tailnet id and the forbidden names: the P7 webhook
+ * sinks. They are owner-controlled HTTPS endpoints, and a fixture that carried
+ * one verbatim would publish where the owner receives webhook traffic.
+ */
+function scrubLiterals(probeEnv) {
+  return [
+    [probeEnv.sinkA, "{sinkA}"],
+    [probeEnv.sinkB, "{sinkB}"],
+  ].filter(([value]) => typeof value === "string" && value !== "");
+}
+
+function armTarget(ctx, { credential, pinned, api }, { guard: guardOptions, countsOnly = true }) {
+  api.__resetOAuthTokenCacheForTests();
+  const authorization = applyProbeCredentials(credential, ctx.tailnetId, ctx.env);
+  assertEnvClean(ctx.env);
+  const guard = createEgressGuard({ target: ctx.tailnetId, ...guardOptions });
+  if (authorization) guard.bindCredential(ctx.tailnetId, authorization);
+  const recorder = createRecorder({
+    guard,
+    tailnetId: ctx.tailnetId,
+    // The SAME list main refuses targets against, ambient names included --
+    // it used to be TS_PROBE_FORBIDDEN_TAILNETS alone, so the shell's own
+    // TAILSCALE_TAILNET was refused as a target but not scrubbed from a body.
+    forbidden: ctx.forbidden ?? [],
+    literals: scrubLiterals(ctx.probeEnv),
+    targetKind: ctx.targetKind,
+    credentialKind: credential.kind,
+    pinnedBuildVersion: pinned.version,
+    openapiPath: ctx.probeEnv.openapi ?? null,
+    countsOnly,
+    repoRoot: REPO_ROOT,
+  });
+  return { guard, recorder };
+}
+
 /* ------------------------------------------------------------- commands -- */
 
 async function commandRun(args, ctx, log) {
@@ -1457,7 +1605,7 @@ async function commandRun(args, ctx, log) {
     return 0;
   }
 
-  assertExecuteAllowed({ execute: true, command: "run" });
+  assertExecuteAllowed({ execute: args.flags.execute, command: "run" });
   // Before runLive reads a credential or loads the pinned build, and before
   // any plan sends: one misfit plan refuses the whole run.
   const checked = planRunPreconditions(plans, args, ctx);
@@ -1465,32 +1613,8 @@ async function commandRun(args, ctx, log) {
 }
 
 async function runLive(checked, args, ctx, log) {
-  const credential = targetCredential(ctx.probeEnv);
-  if (!credential) {
-    throw new ProbeRefusal(
-      "no-credential",
-      ctx.probeEnv.targetKind === "human"
-        ? "TS_PROBE_API_KEY is unset. A human target needs the user-owned key -- invites require an inviting user."
-        : "TS_PROBE_OAUTH_CLIENT_ID / TS_PROBE_OAUTH_CLIENT_SECRET are unset. An API-only target is reached with its OWN client.",
-    );
-  }
-  // Every probe secret this environment carries, not just the one this run
-  // authenticates with: a mint credential is a credential, and "is this the
-  // ambient production key pasted into a probe slot?" is the same question
-  // whichever slot it was pasted into.
-  assertCredentialIsolation(
-    {
-      [credential.label]: credential.secret,
-      TS_PROBE_API_KEY: ctx.probeEnv.apiKey,
-      TS_PROBE_OAUTH_CLIENT_SECRET: ctx.probeEnv.oauthClientSecret,
-      TS_PROBE_CREATING_CLIENT_SECRET: ctx.probeEnv.creatingClientSecret,
-      TS_PROBE_DOWNSCOPE_CLIENT_SECRET: ctx.probeEnv.downscopeClientSecret,
-    },
-    ctx.ambient,
-  );
-
-  const pinned = resolvePinnedDist(ctx.env, { requirePin: true, repoRoot: REPO_ROOT });
-  const api = await loadPinnedApi(pinned);
+  const build = await loadTargetBuild(ctx);
+  const { api, pinned } = build;
   log(`Pinned build: ${pinned.dir} (v${pinned.version})`);
 
   for (const { plan, readOnlyDrop, methods, countsOnly, emptinessOverridden, recordChecked } of checked) {
@@ -1521,38 +1645,20 @@ async function runLive(checked, args, ctx, log) {
     // One credential set per plan, with the module-global OAuth cache cleared
     // between them (critic amendment 3). Without this a token minted for target
     // A can be replayed on target B's arm and the "-" guard never sees it.
-    api.__resetOAuthTokenCacheForTests();
-    const authorization = applyProbeCredentials(credential, ctx.tailnetId, ctx.env);
-    assertEnvClean(ctx.env);
-
-    const guard = createEgressGuard({
-      target: ctx.tailnetId,
-      // `mode` is the label in the guard's refusal text; `methods` is the rule.
-      // Under the GET-only drop the list can be EMPTY (P14's only method is
-      // POST), and an empty list permits nothing, which is the intent.
-      mode: readOnlyDrop || (methods.length === 1 && methods[0] === "GET") ? "readonly" : "full",
-      methods,
-      allowedRequests: plan.allowedRequests ?? null,
-      allowBareTailnetGet: plan.allowBareTailnetGet === true,
-      allowOrganizations: false,
-    });
-    if (authorization) guard.bindCredential(ctx.tailnetId, authorization);
-
     // `countsOnly` is decided in assertRunPreconditions, with the rest of the
     // per-target rules, so a test can read it without driving a live run.
-    const recorder = createRecorder({
-      guard,
-      tailnetId: ctx.tailnetId,
-      // The SAME list main refuses targets against, ambient names included --
-      // it used to be TS_PROBE_FORBIDDEN_TAILNETS alone, so the shell's own
-      // TAILSCALE_TAILNET was refused as a target but not scrubbed from a body.
-      forbidden: ctx.forbidden ?? [],
-      targetKind: ctx.targetKind,
-      credentialKind: credential.kind,
-      pinnedBuildVersion: pinned.version,
-      openapiPath: ctx.probeEnv.openapi ?? null,
+    const { guard, recorder } = armTarget(ctx, build, {
+      guard: {
+        // `mode` is the label in the guard's refusal text; `methods` is the rule.
+        // Under the GET-only drop the list can be EMPTY (P14's only method is
+        // POST), and an empty list permits nothing, which is the intent.
+        mode: readOnlyDrop || (methods.length === 1 && methods[0] === "GET") ? "readonly" : "full",
+        methods,
+        allowedRequests: plan.allowedRequests ?? null,
+        allowBareTailnetGet: plan.allowBareTailnetGet === true,
+        allowOrganizations: false,
+      },
       countsOnly,
-      repoRoot: REPO_ROOT,
     });
 
     // Which OAuth client this plan's mints authenticate with. P9 uses the
@@ -1578,6 +1684,7 @@ async function runLive(checked, args, ctx, log) {
     const seededDeviceWrites = planSeedsDeviceWrites(plan, ctx);
     const planCtx = {
       ...ctx,
+      planWrote: false,
       api,
       pinned,
       guard,
@@ -1645,7 +1752,7 @@ async function commandProvision(args, ctx, log) {
     log("DRY RUN -- nothing was sent.");
     return 0;
   }
-  assertExecuteAllowed({ execute: true, command: "provision" });
+  assertExecuteAllowed({ execute: args.flags.execute, command: "provision" });
 
   if (!ctx.probeEnv.provisionClientId || !ctx.probeEnv.provisionClientSecret) {
     throw new ProbeRefusal(
@@ -1681,6 +1788,9 @@ async function commandProvision(args, ctx, log) {
   const recorder = createRecorder({
     guard,
     tailnetId: `${PROBE_NAME_PREFIX}unset`,
+    // No target exists yet, so this is not armTarget -- but the forbidden names
+    // are scrubbed here as everywhere else.
+    forbidden: ctx.forbidden ?? [],
     targetKind: "api-only",
     credentialKind: "oauth",
     pinnedBuildVersion: pinned.version,
@@ -1761,29 +1871,11 @@ async function commandPreflight(args, ctx, log) {
     log("DRY RUN -- nothing was sent.");
     return 0;
   }
-  assertExecuteAllowed({ execute: true, command: "preflight" });
+  assertExecuteAllowed({ execute: args.flags.execute, command: "preflight" });
 
-  const credential = targetCredential(ctx.probeEnv);
-  if (!credential) throw new ProbeRefusal("no-credential", "No target credential in TS_PROBE_*.");
-  assertCredentialIsolation({ [credential.label]: credential.secret }, ctx.ambient);
-
-  const pinned = resolvePinnedDist(ctx.env, { requirePin: true, repoRoot: REPO_ROOT });
-  const api = await loadPinnedApi(pinned);
-  api.__resetOAuthTokenCacheForTests();
-  const authorization = applyProbeCredentials(credential, ctx.tailnetId, ctx.env);
-  assertEnvClean(ctx.env);
-
-  const guard = createEgressGuard({ target: ctx.tailnetId, mode: "readonly", methods: ["GET"] });
-  if (authorization) guard.bindCredential(ctx.tailnetId, authorization);
-  const recorder = createRecorder({
-    guard,
-    tailnetId: ctx.tailnetId,
-    targetKind: ctx.targetKind,
-    credentialKind: credential.kind,
-    pinnedBuildVersion: pinned.version,
-    countsOnly: true,
-    repoRoot: REPO_ROOT,
-  });
+  const build = await loadTargetBuild(ctx);
+  const { api } = build;
+  const { recorder } = armTarget(ctx, build, { guard: { mode: "readonly", methods: ["GET"] } });
   recorder.setContext({ probeId: "preflight", step: 1, arm: "observe" });
   recorder.install();
 
@@ -1856,31 +1948,14 @@ async function commandCleanup(args, ctx, log) {
     log("DRY RUN -- nothing was sent.");
     return 0;
   }
-  assertExecuteAllowed({ execute: true, command: "cleanup" });
+  assertExecuteAllowed({ execute: args.flags.execute, command: "cleanup" });
 
-  const credential = targetCredential(ctx.probeEnv);
-  if (!credential) throw new ProbeRefusal("no-credential", "No target credential in TS_PROBE_*.");
   // The same G0 check run/preflight/provision make: cleanup sends DELETEs and
   // POSTs, and a pasted production key in the probe slot would send them there.
-  assertCredentialIsolation({ [credential.label]: credential.secret }, ctx.ambient);
-  const pinned = resolvePinnedDist(ctx.env, { requirePin: true, repoRoot: REPO_ROOT });
-  const api = await loadPinnedApi(pinned);
-  api.__resetOAuthTokenCacheForTests();
-  const authorization = applyProbeCredentials(credential, ctx.tailnetId, ctx.env);
-  assertEnvClean(ctx.env);
-
-  const guard = createEgressGuard({ target: ctx.tailnetId, methods: ["GET", "DELETE", "PUT", "POST"] });
-  if (authorization) guard.bindCredential(ctx.tailnetId, authorization);
+  const build = await loadTargetBuild(ctx);
+  const { api } = build;
+  const { guard, recorder } = armTarget(ctx, build, { guard: { methods: ["GET", "DELETE", "PUT", "POST"] } });
   for (const entry of pending) guard.registerId(entry.undo.id);
-  const recorder = createRecorder({
-    guard,
-    tailnetId: ctx.tailnetId,
-    targetKind: ctx.targetKind,
-    credentialKind: credential.kind,
-    pinnedBuildVersion: pinned.version,
-    countsOnly: true,
-    repoRoot: REPO_ROOT,
-  });
   recorder.install();
   try {
     for (const entry of pending) {
@@ -1917,7 +1992,7 @@ function describeJournalEntry(entry) {
     const what = entry.v === 2 ? "create in flight" : "older-harness breadcrumb";
     return `${what} (${entry.aboutToSend}); sweep: ${entry.sweep}`;
   }
-  return `${entry.undo.method} ${entry.undo.path}`;
+  return `${entry.undo.method} ${entry.undo.path}${entry.residue ? `; residue: ${entry.residue}` : ""}`;
 }
 
 /**
@@ -1938,7 +2013,10 @@ export function reportManualWork(journal, log) {
   const inFlight = orphanBreadcrumbs.filter((crumb) => crumb.v === 2);
   const legacy = orphanBreadcrumbs.filter((crumb) => crumb.v !== 2);
   if (manual.length > 0) {
-    log(`${manual.length} create(s) returned no id, so they cannot be replayed. Sweep these by hand:`);
+    log(
+      `${manual.length} undo(s) cannot be replayed (a create that returned no id, or a plan cleanup step that was ` +
+        "skipped). Sweep these by hand:",
+    );
     for (const entry of manual) log(`    ${entry.probeId} step ${entry.step}: ${describeJournalEntry(entry)}`);
   }
   if (inFlight.length > 0) {
@@ -1980,30 +2058,13 @@ async function commandTeardown(args, ctx, log) {
     log("DRY RUN -- nothing was sent.");
     return 0;
   }
-  assertExecuteAllowed({ execute: true, command: "teardown" });
+  assertExecuteAllowed({ execute: args.flags.execute, command: "teardown" });
   assertProvenance(ctx.state.targets[ctx.tailnetId], ctx.tailnetId);
   assertTypedConfirmation(typeof confirm === "string" ? confirm : undefined, ctx.tailnetId);
 
-  const credential = targetCredential(ctx.probeEnv);
-  if (!credential) throw new ProbeRefusal("no-credential", "No target credential in TS_PROBE_*.");
-  assertCredentialIsolation({ [credential.label]: credential.secret }, ctx.ambient);
-  const pinned = resolvePinnedDist(ctx.env, { requirePin: true, repoRoot: REPO_ROOT });
-  const api = await loadPinnedApi(pinned);
-  api.__resetOAuthTokenCacheForTests();
-  const authorization = applyProbeCredentials(credential, ctx.tailnetId, ctx.env);
-  assertEnvClean(ctx.env);
-
-  const guard = createEgressGuard({ target: ctx.tailnetId, methods: ["GET", "DELETE"], allowOrganizations: true });
-  if (authorization) guard.bindCredential(ctx.tailnetId, authorization);
-  const recorder = createRecorder({
-    guard,
-    tailnetId: ctx.tailnetId,
-    targetKind: ctx.targetKind,
-    credentialKind: credential.kind,
-    pinnedBuildVersion: pinned.version,
-    countsOnly: true,
-    repoRoot: REPO_ROOT,
-  });
+  const build = await loadTargetBuild(ctx);
+  const { pinned } = build;
+  const { recorder } = armTarget(ctx, build, { guard: { methods: ["GET", "DELETE"], allowOrganizations: true } });
   recorder.setContext({ probeId: "teardown", step: 1, arm: "cleanup" });
   recorder.install();
   let deleted;
@@ -2051,6 +2112,10 @@ function commandScrubCheck(ctx, log) {
     ["TS_PROBE_PROVISION_CLIENT_SECRET", ctx.probeEnv.provisionClientSecret],
     ["TS_PROBE_CREATING_CLIENT_SECRET", ctx.probeEnv.creatingClientSecret],
     ["TS_PROBE_DOWNSCOPE_CLIENT_SECRET", ctx.probeEnv.downscopeClientSecret],
+    // Not credentials, but owner-controlled endpoints the recorder replaces
+    // with {sinkA}/{sinkB}; one surviving verbatim is the same kind of leak.
+    ["TS_PROBE_SINK_A", ctx.probeEnv.sinkA],
+    ["TS_PROBE_SINK_B", ctx.probeEnv.sinkB],
     ...Object.values(ctx.state.targets ?? {}).flatMap((t) =>
       t.oauthClientSecret ? [[`state:${t.tailnetId}`, t.oauthClientSecret]] : [],
     ),
@@ -2061,7 +2126,7 @@ function commandScrubCheck(ctx, log) {
     `scrub-check: ${files.length} fixture file(s) under ${fixtureRoot}, ${secrets.length} live secret(s) to look for.`,
   );
   log(
-    `Secrets are compared by value and reported by fingerprint only: ${secrets.map(([n]) => n).join(", ") || "none"}`,
+    `Secrets and sinks are compared by value and reported by fingerprint only: ${secrets.map(([n]) => n).join(", ") || "none"}`,
   );
 
   let findings = 0;
@@ -2200,9 +2265,24 @@ export async function main(argv, { env = process.env, log = console.log, git, re
   // commands write this file and every one of them writes `state.targets`,
   // which carries a disposable tailnet's OAuth client secret.
   assertStatePathSafe(statePath, { repoRoot: REPO_ROOT, ...(git && env !== process.env ? { git } : {}) });
-  const state = readState(statePath);
+  // `list` prints plans and reads nothing from the state file, so an unreadable
+  // one is reported there rather than failing the listing. Every other command
+  // still refuses it: they write the journal or read the secrets it holds.
+  let state;
+  let stateError = null;
+  try {
+    state = readState(statePath);
+  } catch (err) {
+    if (args.command !== "list" || !(err instanceof ProbeRefusal)) throw err;
+    stateError = err;
+  }
 
   if (args.command === "list") {
+    if (stateError) {
+      log(`NOTE: [${stateError.code}] ${stateError.message}`);
+      log("      `list` does not need the state file; every other command refuses until it is fixed.");
+      log("");
+    }
     for (const plan of PLANS) {
       for (const line of planHeader(plan)) log(line);
       log("");
@@ -2225,13 +2305,7 @@ export async function main(argv, { env = process.env, log = console.log, git, re
   const willExecute = args.flags.execute === true;
   let tailnetId = probeEnv.tailnetId;
   if (willExecute && args.command === "provision") {
-    if (forbidden.length === 0) {
-      throw new ProbeRefusal(
-        "empty-forbidden-list",
-        "TS_PROBE_FORBIDDEN_TAILNETS is empty. Set it to the real tailnet's id AND its name/domain, " +
-          "comma-separated. The harness refuses to send anything without a non-empty forbidden list.",
-      );
-    }
+    assertForbiddenListNonEmpty(forbidden);
   } else if (willExecute) {
     tailnetId = assertExplicitTarget(probeEnv.tailnetId, forbidden);
   } else {
@@ -2298,6 +2372,9 @@ export async function main(argv, { env = process.env, log = console.log, git, re
     forbidden,
     now: new Date(),
     flags: args.flags,
+    // Stamped on every journal entry this invocation writes, so a plan's
+    // journal sweep replays its own run's undos and never an earlier run's.
+    runId: `${new Date().toISOString()}-${randomBytes(4).toString("hex")}`,
   };
 
   switch (args.command) {
