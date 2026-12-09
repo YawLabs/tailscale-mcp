@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] -- 2026-12-08
+
 ### Changed
 - `tailscale_set_log_stream_config`, `tailscale_rotate_webhook_secret` and `tailscale_update_service` are now annotated `destructiveHint: true`: each overwrites state that cannot be recovered (the old stream destination, the old signing secret, omitted ports or tags). 27 tools now carry the hint, up from 24.
 - `tailscale_update_tailnet_settings` no longer accepts `regionalRoutingOn`. Tailscale's API documents it as read-only, superseded by `routeSelection` (use `routeSelection: "regional-routing"`); a value passed for it is now dropped by the input schema instead of being sent.
