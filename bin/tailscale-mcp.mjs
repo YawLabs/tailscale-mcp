@@ -106,7 +106,7 @@
  * shipped bundle; keep it in step.
  *
  * MINIMUM OAM VERSION
- * The latest oam release, 0.22.0 -- bump OAM_MIN when oam ships a newer one.
+ * The latest oam release, 0.23.1 -- bump OAM_MIN when oam ships a newer one.
  * Only the current oam is used and verified; an older one is passed over for a
  * newer oam, or for Node. The floor is not cosmetic: before 0.9.0
  * `child_process.execFile` ran its arguments through a SHELL, `exec` accepted
@@ -139,7 +139,7 @@ import { basename, delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The latest oam release, and the oldest one used. See MINIMUM OAM VERSION above. */
-const OAM_MIN = [0, 22, 0];
+const OAM_MIN = [0, 23, 1];
 
 /**
  * The oldest Node this package supports, matching package.json `engines.node`.
@@ -213,7 +213,7 @@ function pathKey(p) {
  * `<abs path>/oam run <this file>` from a bundled copy that is neither
  * installed nor on PATH, and under TAILSCALE_MCP_SANDBOX=1 that binary is a
  * perfectly good fresh oam to respawn. process.execPath is oam's own binary
- * there (checked on oam 0.22.0). Gated on the basename as well as
+ * there (checked on oam 0.23.1). Gated on the basename as well as
  * `process.versions.oam`, so a Node that merely poses as oam -- as
  * launcher.test.ts does -- is never mistaken for one. Gated on the host being
  * at or above OAM_MIN too: a host below the floor can never be chosen, so

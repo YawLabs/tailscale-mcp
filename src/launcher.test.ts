@@ -244,7 +244,7 @@ describe("launcher oam version floor", () => {
     "atLeast",
   );
 
-  it("is 0.22.0, the latest oam release", () => {
+  it("is 0.23.1, the latest oam release", () => {
     // Only the latest oam is used and verified -- the floor README.md and the
     // MINIMUM OAM VERSION block both state. It is not cosmetic either: below
     // 0.9.0 oam ran execFile arguments through a shell, re-splitting them on
@@ -253,7 +253,7 @@ describe("launcher oam version floor", () => {
     // local-CLI paths. Lowering the constant is a one-token change with no other
     // symptom, so it has to arrive as a deliberate diff through here -- and so
     // does raising it when oam ships a newer release.
-    assert.deepEqual(OAM_MIN, [0, 22, 0]);
+    assert.deepEqual(OAM_MIN, [0, 23, 1]);
   });
 
   it("refuses a version that could not be read at all", () => {
