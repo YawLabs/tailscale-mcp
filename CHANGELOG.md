@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `tailscale_set_log_stream_config`, `tailscale_rotate_webhook_secret` and `tailscale_update_service` are now annotated `destructiveHint: true`: each overwrites state that cannot be recovered (the old stream destination, the old signing secret, omitted ports or tags). 27 tools now carry the hint, up from 24.
+- `tailscale_update_tailnet_settings` no longer accepts `regionalRoutingOn`. Tailscale's API documents it as read-only, superseded by `routeSelection` (use `routeSelection: "regional-routing"`); a value passed for it is now dropped by the input schema instead of being sent.
 - `tailscale_diff_acl_access` checks an explicit `principals` list in full; the default cap of 25 now applies only to the auto-discovered list, or when `maxPrincipals` is passed. The 60-second time budget still applies.
 - `tailscale_set_dns_configuration` and `tailscale_create_oauth_app` descriptions say their request field names are not yet verified against the live API and ask the caller to read the result back.
 - Posture-attribute `expiry` (single and batch) is validated as RFC 3339 before any request is sent.

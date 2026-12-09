@@ -633,7 +633,7 @@ describe("Tool handlers", () => {
         usersApprovalOn: false,
         usersRoleAllowedToJoinExternalTailnets: "member",
         networkFlowLoggingOn: true,
-        regionalRoutingOn: true,
+        routeSelection: "regional-routing",
         postureIdentityCollectionOn: false,
         httpsEnabled: true,
         aclsExternallyManagedOn: true,
@@ -700,22 +700,15 @@ describe("Tool handlers", () => {
       assert.equal(tool.inputSchema.safeParse({ adminConsoleSessionTimeoutMinutes: -1 }).success, false);
     });
 
-    it("refuses routeSelection together with the legacy regionalRoutingOn before any request", async () => {
-      // The spec: "A PATCH request must not specify both the regionalRoutingOn
-      // and routeSelection fields."
+    it("no longer accepts the read-only legacy regionalRoutingOn", async () => {
+      // Tailscale's spec documents regionalRoutingOn as read-only, superseded by
+      // routeSelection, so it is not part of the write schema: the schema strips
+      // it and it never reaches the PATCH body.
       const { tailnetTools } = await import("./tools/tailnet.js");
-      let called = false;
-      globalThis.fetch = async () => {
-        called = true;
-        return mockFetchResponse(200, {});
-      };
-      const handler = findTool(tailnetTools, "tailscale_update_tailnet_settings").handler as (
-        input: Record<string, unknown>,
-      ) => Promise<unknown>;
-      await assert.rejects(() => handler({ regionalRoutingOn: false, routeSelection: "magicroute" }), {
-        message: /routeSelection or regionalRoutingOn, not both/,
-      });
-      assert.equal(called, false);
+      const tool = findTool(tailnetTools, "tailscale_update_tailnet_settings");
+      const parsed = tool.inputSchema.safeParse({ regionalRoutingOn: true, routeSelection: "magicroute" });
+      assert.equal(parsed.success, true);
+      assert.deepEqual(parsed.data, { routeSelection: "magicroute" });
     });
   });
 
