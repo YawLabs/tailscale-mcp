@@ -177,18 +177,25 @@ describe("the sandbox grant on a real oam", { skip: SKIP }, () => {
     }
   });
 
-  it("refuses fetch to api.tailscale.com on any port but 443", () => {
-    // The grant is port-scoped since the 0.18.0 floor. Refused before anything
-    // is dialled, so this needs no network.
+  it("admits fetch to api.tailscale.com on 443 and refuses it on any other port", () => {
+    // The grant is port-scoped since the 0.18.0 floor. The :8080 refusal comes
+    // before anything is dialled, so that half needs no network. The :443 half
+    // does dial, so it only asserts the sandbox did not refuse it: a response,
+    // or any network-level failure on an offline box, both mean admitted.
+    // redirect: 'manual' because GET / on api.tailscale.com answers 302 to
+    // another host, and following it is (rightly) refused, which would read as
+    // the :443 grant failing.
     const probe = join(dir, "net.mjs");
     writeFileSync(
       probe,
       [
-        "try {",
-        '  await fetch("http://api.tailscale.com:8080/", { signal: AbortSignal.timeout(5000) });',
-        '  console.log("ADMITTED");',
-        "} catch (err) {",
-        '  console.log(err?.code ?? err?.cause?.code ?? "OTHER");',
+        "for (const url of ['http://api.tailscale.com:8080/', 'https://api.tailscale.com/']) {",
+        "  try {",
+        "    await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(5000) });",
+        '    console.log("ADMITTED");',
+        "  } catch (err) {",
+        '    console.log(err?.code ?? err?.cause?.code ?? "OTHER");',
+        "  }",
         "}",
       ].join("\n"),
     );
@@ -198,7 +205,10 @@ describe("the sandbox grant on a real oam", { skip: SKIP }, () => {
       timeout: 60_000,
       windowsHide: true,
     });
-    assert.equal(r.stdout.trim(), "ERR_ACCESS_DENIED", `stdout: ${r.stdout} stderr: ${r.stderr}`);
+    const [port8080, port443] = r.stdout.trim().split(/\r?\n/);
+    assert.equal(port8080, "ERR_ACCESS_DENIED", `stdout: ${r.stdout} stderr: ${r.stderr}`);
+    assert.ok(port443, `no result for :443 -- stdout: ${r.stdout} stderr: ${r.stderr}`);
+    assert.notEqual(port443, "ERR_ACCESS_DENIED", `the :443 grant was refused -- stderr: ${r.stderr}`);
   });
 });
 
