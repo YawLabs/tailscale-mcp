@@ -34,7 +34,7 @@ export default {
   blastRadius:
     "Additive only: probe OAuth apps whose secrets are never persisted and which are useless without the secret plus a user's consent. Worst case after a crash is an inert leftover registration. Alpha feature; may simply be disabled on the target.",
   cleanup:
-    "DELETE /tailnet/{T}/oauth-apps/{id} for each created id; GET /tailnet/{T}/oauth-apps must then list no yaw-probe-c9-* app.",
+    "DELETE /tailnet/{T}/oauth-apps/{id} for each created id (and yaw-probe-does-not-exist, should the step-1 PUT have upserted it); GET /tailnet/{T}/oauth-apps must then list no yaw-probe-c9-* app.",
   outcomes: [
     {
       when: "CURRENT 200 and the URIs are stored",
@@ -62,14 +62,22 @@ export default {
         method: "PUT",
         path: "/tailnet/{T}/oauth-apps/yaw-probe-does-not-exist",
         body: { name: "yaw-probe-c9-precheck" },
-        // Anything but a 404 ends the plan, cleanup included, as P6's precheck
-        // does. A 200 would mean a PUT to an id that cannot exist UPSERTED an
-        // app, and every later arm would be reading a server this plan does not
-        // understand; a 403 or a transport failure answers nothing either.
-        abortUnlessStatus: 404,
+        // A 404, 405 or 400 lets the plan go on: each proves the PUT made
+        // nothing, and a 405/400 is the "no update endpoint" answer step 8
+        // expects -- steps 2-7 never PUT, so it must not cost them. Anything
+        // else ends the plan, cleanup included, as P6's precheck does. A 2xx
+        // would mean a PUT to an id that cannot exist UPSERTED an app, and
+        // every later arm would be reading a server this plan does not
+        // understand; a 403 (no oauth_apps scope, so every arm 403s too), a
+        // transport failure or a 5xx answers nothing either.
+        abortUnlessStatus: [404, 405, 400],
+        // Only an upsert leaves anything to remove. Path-addressed, so it is
+        // journalled whatever the status -- before the abort above can fire --
+        // and a replay that 404s (the usual case) simply counts as done.
+        undo: { method: "DELETE", path: "/tailnet/{T}/oauth-apps/yaw-probe-does-not-exist" },
         expect:
           "A 404. Its BODY is the point: a routed-but-absent 404 reads differently from an unrouted one, and that tells us whether a later 404 means the feature is off.",
-        note: "Reviewer addition: non-mutating, because the id cannot exist.",
+        note: "Reviewer addition: non-mutating unless the PUT upserts, which the abort and the DELETE undo cover.",
       },
       {
         n: 2,
