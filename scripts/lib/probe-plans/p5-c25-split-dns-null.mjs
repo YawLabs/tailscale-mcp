@@ -27,7 +27,7 @@ export default {
   blastRadius:
     "PATCH arm: a split-DNS route for a probe-only domain under example.com is pushed to every device's netmap and removed again. The PUT arm is replace-all (openapi.yaml:1763-1768) and is never permitted on an unattested target.",
   cleanup:
-    "GET must show no *.yaw-probe.example.com keys. Fallback: PUT the baseline map captured in step 1. On target A, teardown covers it.",
+    "GET must show no *.yaw-probe.example.com keys. Fallback: PUT the baseline map captured in step 1. On target A, teardown covers it. On an unattested target that PUT is skipped, so if c25.yaw-probe.example.com survived steps 4 and 7, remove it by hand in the admin console.",
   outcomes: [
     {
       when: "`[]` leaves `domain: []` behind",
@@ -117,6 +117,7 @@ export default {
         bodyFromStep: 1,
         requires: { attestedTarget: true },
         expect: "GET must then show no *.yaw-probe.example.com keys.",
+        note: "Step 2's seed has no undo of its own: removing the domain IS the behaviour under test, so no request is known to undo it. When this step is skipped (any unattested target) after step 2 was sent, the runner prints a RESIDUE line and journals a manual-sweep entry, so `cleanup` names c25.yaw-probe.example.com until it is checked by hand and acknowledged with --ack-manual.",
       },
     ];
   },

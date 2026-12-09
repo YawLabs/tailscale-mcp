@@ -7,32 +7,37 @@
  * enough to point a destructive write at a real tailnet.
  *
  * The facts that shape all of this were first read in src/api.ts of this repo
- * at tag v0.20.2 and re-verified at tag v0.23.4; the line numbers below are
- * v0.23.4's. The pinned build is no longer a fixed tag -- its baseline is
- * whichever stable release resolveCurrentReleaseVersion() resolves to, so it
- * moves with every release. All four facts MUST hold for that release: when
- * the baseline moves, re-read them in `git show vX.Y.Z:src/api.ts` before
- * trusting a run against it. A release that, say, sent requests through
- * undici.request instead of the global fetch would walk straight past the
- * fetch-layer guard below without any refusal firing.
+ * at tag v0.20.2, re-verified at v0.23.4, and re-verified again against the
+ * working tree after v0.25.1. They are cited by FUNCTION NAME, not line
+ * number: line numbers drifted with every release and the old ones here had
+ * stopped pointing at anything. The pinned build is no longer a fixed tag --
+ * its baseline is whichever stable release resolveCurrentReleaseVersion()
+ * resolves to, so it moves with every release. All four facts MUST hold for
+ * that release: when the baseline moves, re-read them in
+ * `git show vX.Y.Z:src/api.ts` before trusting a run against it. A release
+ * that, say, sent requests through undici.request instead of the global fetch
+ * would walk straight past the fetch-layer guard below without any refusal
+ * firing.
  *
- *  1. getAuthConfig (api.ts:94-135) checks `apiKey !== undefined` FIRST, so an
- *     ambient TAILSCALE_API_KEY wins over the OAuth pair. The owner's shell
- *     exports the real key, so a harness that merely set OAuth vars for a
- *     disposable tailnet would still send every request with the real
- *     credential.
- *  2. getTailnet (api.ts:316-318) is `process.env.TAILSCALE_TAILNET || "-"`,
- *     and "-" means "whatever tailnet this token is scoped to". Combined with
- *     (1) that is the real tailnet. Note the `||`: an empty string falls back
- *     to "-" as well, so "set it to blank" is not a way to disable it.
- *  3. The OAuth token cache is a module-global (api.ts:77), invalidated only by
- *     wall-clock expiry or a 401, so a token minted for one target can be
- *     replayed on another target's arm unless the cache is reset between
- *     credential sets. api.ts exports __resetOAuthTokenCacheForTests (api.ts:87)
+ *  1. getAuthConfig checks `apiKey !== undefined` FIRST, so an ambient
+ *     TAILSCALE_API_KEY wins over the OAuth pair. The owner's shell exports
+ *     the real key, so a harness that merely set OAuth vars for a disposable
+ *     tailnet would still send every request with the real credential.
+ *  2. getTailnet is `process.env.TAILSCALE_TAILNET?.trim() || "-"`, and "-"
+ *     means "whatever tailnet this token is scoped to". Combined with (1) that
+ *     is the real tailnet. Note the `||`: an empty or all-whitespace value
+ *     falls back to "-" as well, so "set it to blank" is not a way to disable
+ *     it.
+ *  3. The OAuth token cache is a module-global (`oauthToken`, read by
+ *     getOAuthAccessToken), invalidated only by wall-clock expiry or a 401
+ *     (invalidateOAuthTokenOnUnauthorized), so a token minted for one target
+ *     can be replayed on another target's arm unless the cache is reset
+ *     between credential sets. api.ts exports __resetOAuthTokenCacheForTests
  *     for that.
- *  4. Both request paths call the GLOBAL fetch at call time (api.ts:211 for the
- *     token exchange, api.ts:850 for everything else), which is what makes
- *     a fetch-layer egress guard possible at all.
+ *  4. Both request paths call the GLOBAL fetch at call time
+ *     (getOAuthAccessToken for the token exchange, executeFetch -- reached
+ *     through apiRequest -- for everything else), which is what makes a
+ *     fetch-layer egress guard possible at all.
  *
  * So: strip every TAILSCALE_* name before importing anything from dist, address
  * an explicit tailnet id always, block "/tailnet/-/" at the fetch layer, and
@@ -151,7 +156,7 @@ function lookupEnv(env, name, platform) {
  *
  * TAILSCALE_OAUTH_TAILNET is in the list because it must be CLEARED, never set:
  * reaching a disposable tailnet through `?tailnet=` on the token exchange is
- * the unverified mechanism finding C7 is about (api.ts:131-146). If the param
+ * the unverified mechanism finding C7 is about (getOAuthTailnet in api.ts). If the param
  * is silently ignored the minted token addresses the CREATING tailnet, and
  * every subsequent request would land on the real one. The harness reaches
  * target A with target A's own OAuth client instead.
@@ -257,17 +262,25 @@ export function assertExplicitTarget(tailnetId, forbidden, { requireForbiddenLis
     );
   }
   const list = normalizeForbidden(forbidden);
-  if (requireForbiddenList && list.length === 0) {
+  if (requireForbiddenList) assertForbiddenListNonEmpty(list);
+  if (list.includes(target.toLowerCase())) {
+    refuse("forbidden-target", `Tailnet ${JSON.stringify(target)} is on TS_PROBE_FORBIDDEN_TAILNETS.`);
+  }
+  return target;
+}
+
+/**
+ * G1's forbidden-list half on its own, for `provision`, which has no target to
+ * check yet. One refusal text for both callers.
+ */
+export function assertForbiddenListNonEmpty(forbidden) {
+  if (normalizeForbidden(forbidden).length === 0) {
     refuse(
       "empty-forbidden-list",
       "TS_PROBE_FORBIDDEN_TAILNETS is empty. Set it to the real tailnet's id AND its name/domain, " +
         "comma-separated. The harness refuses to send anything without a non-empty forbidden list.",
     );
   }
-  if (list.includes(target.toLowerCase())) {
-    refuse("forbidden-target", `Tailnet ${JSON.stringify(target)} is on TS_PROBE_FORBIDDEN_TAILNETS.`);
-  }
-  return target;
 }
 
 export function normalizeForbidden(forbidden) {
@@ -805,6 +818,28 @@ export function createEgressGuard({
     refuse(code, message);
   }
 
+  /**
+   * decodeURIComponent throws a URIError on a malformed escape (`%E0%A4%A`,
+   * `%ZZ`). Thrown raw, that left the fetch wrapper without going through
+   * block(), so the request was refused but never counted in blockedRequests
+   * -- and apiRequest swallows a thrown fetch into an envelope and retries it,
+   * so the runner never learned the guard had refused anything.
+   */
+  function decodeSegment(segment, parsed, method) {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return block(
+        parsed.href,
+        method,
+        "malformed percent-encoding",
+        "egress-bad-path",
+        `Refusing ${method} ${parsed.pathname}: a path segment is not valid percent-encoding, so the harness ` +
+          "cannot tell which tailnet or object it names.",
+      );
+    }
+  }
+
   return {
     mode,
     setContext(next) {
@@ -912,7 +947,7 @@ export function createEgressGuard({
 
       const tailnetMatch = /^\/tailnet\/([^/]+)(\/.*)?$/.exec(rest);
       if (tailnetMatch) {
-        const named = decodeURIComponent(tailnetMatch[1]);
+        const named = decodeSegment(tailnetMatch[1], parsed, upper);
         if (named === "-") {
           if (!(allowBareTailnetGet && upper === "GET")) {
             block(
@@ -928,7 +963,7 @@ export function createEgressGuard({
           return { allowed: true, kind: "bare-tailnet-discriminator" };
         }
         // Case-insensitive HERE only, matching how the forbidden list is
-        // normalized at :259 (toLowerCase): a capitalized TS_PROBE_TAILNET_ID
+        // normalized in normalizeForbidden (toLowerCase): a capitalized TS_PROBE_TAILNET_ID
         // must not refuse every request as "wrong tailnet" while the same value
         // passes the forbidden check. Refusal for a genuinely different tailnet
         // is unchanged.
@@ -978,7 +1013,7 @@ export function createEgressGuard({
         /^\/(webhooks|user-invites|device-invites)\/([^/]+)$/.exec(rest) ??
         /^\/(device)\/([^/]+)\/device-invites$/.exec(rest);
       if (resourceMatch) {
-        const id = decodeURIComponent(resourceMatch[2]);
+        const id = decodeSegment(resourceMatch[2], parsed, upper);
         if (!registeredIds.has(id)) {
           block(
             parsed.href,
@@ -1006,7 +1041,7 @@ export function createEgressGuard({
 
     /**
      * Critic amendment 3: a token minted for target A must not ride onto target
-     * B just because api.ts caches it in a module-global (api.ts:41). The
+     * B just because api.ts caches it in a module-global (`oauthToken`). The
      * harness also resets that cache between credential sets; this is the check
      * that catches it if the reset is ever missed.
      *
@@ -1039,7 +1074,7 @@ export function createEgressGuard({
           "egress-credential-mismatch",
           `Refusing ${method} ${parsed.pathname}: this Authorization header was already used for ` +
             `${JSON.stringify(owner)} and this arm declared ${JSON.stringify(declared)}. A cached OAuth token from ` +
-            "another credential set is the usual cause (api.ts:41 caches the token in a module-global; call " +
+            "another credential set is the usual cause (api.ts caches the token in a module-global; call " +
             "__resetOAuthTokenCacheForTests between credential sets).",
         );
       }
@@ -1052,7 +1087,7 @@ export function createEgressGuard({
  * tailnet, and return the Authorization header when it can be known up front.
  *
  * Clears the five managed names first so a previous arm's credential cannot
- * survive into this one -- api.ts:63 would prefer a left-over TAILSCALE_API_KEY
+ * survive into this one -- getAuthConfig would prefer a left-over TAILSCALE_API_KEY
  * over the OAuth pair set here.
  *
  * TAILSCALE_OAUTH_TAILNET is never set. See PROBE_MANAGED_ENV.
@@ -1064,7 +1099,7 @@ export function applyProbeCredentials(credential, tailnetId, env = process.env) 
   if (target === "" || target === "-") {
     refuse(
       "bare-tailnet-target",
-      `Refusing to set TAILSCALE_TAILNET to ${JSON.stringify(target)}: getTailnet() (api.ts:231-233) turns both ` +
+      `Refusing to set TAILSCALE_TAILNET to ${JSON.stringify(target)}: getTailnet() in api.ts turns both ` +
         'the empty string and "-" into "-", i.e. whatever tailnet the credential is scoped to.',
     );
   }
@@ -1073,7 +1108,7 @@ export function applyProbeCredentials(credential, tailnetId, env = process.env) 
   if (credential?.kind === "api-key") {
     if (!credential.secret) refuse("no-credential", "The probe API-key credential has no secret.");
     env.TAILSCALE_API_KEY = credential.secret;
-    // getAuthHeader (api.ts:212-213) builds exactly this for an API key, so it
+    // getAuthHeader in api.ts builds exactly this for an API key, so it
     // can be bound to the target before a single request goes out.
     return `Basic ${Buffer.from(`${credential.secret}:`).toString("base64")}`;
   }

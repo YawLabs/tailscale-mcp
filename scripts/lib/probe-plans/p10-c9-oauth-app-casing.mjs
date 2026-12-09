@@ -1,4 +1,4 @@
-import { del, get, PATTERNS, post } from "./_shared.mjs";
+import { del, get, PATTERNS, post, put } from "./_shared.mjs";
 
 /**
  * P10 -- does createOAuthApp accept the wire key `redirectUris` the tool sends
@@ -26,7 +26,7 @@ export default {
     get(PATTERNS.oauthApps),
     post(PATTERNS.oauthApps),
     get(PATTERNS.oauthAppById),
-    { method: "PUT", pattern: PATTERNS.oauthAppById },
+    put(PATTERNS.oauthAppById),
     del(PATTERNS.oauthAppById),
   ],
   credentialNeeds:
@@ -62,6 +62,11 @@ export default {
         method: "PUT",
         path: "/tailnet/{T}/oauth-apps/yaw-probe-does-not-exist",
         body: { name: "yaw-probe-c9-precheck" },
+        // Anything but a 404 ends the plan, cleanup included, as P6's precheck
+        // does. A 200 would mean a PUT to an id that cannot exist UPSERTED an
+        // app, and every later arm would be reading a server this plan does not
+        // understand; a 403 or a transport failure answers nothing either.
+        abortUnlessStatus: 404,
         expect:
           "A 404. Its BODY is the point: a routed-but-absent 404 reads differently from an unrouted one, and that tells us whether a later 404 means the feature is off.",
         note: "Reviewer addition: non-mutating, because the id cannot exist.",
@@ -120,11 +125,16 @@ export default {
           scopes: ["auth_keys:create:once"],
         },
         registers: "id",
+        // App B gets its own placeholder: step 7 registers `{id}` too, and its
+        // EXPECTED outcome is a 400 that unbinds it -- so steps 8-9, which
+        // update and read back app B, could never run on `{id}`, and on an
+        // unexpected 200 they would have addressed app C instead.
+        idKey: "B",
         undo: { method: "DELETE", path: "/tailnet/{T}/oauth-apps/{id}" },
         expect: "200 (openapi.yaml:3818-3837, `redirectURIs` required).",
         note: "Reviewer addition: carries `description`, which the tool does not model today -- PR26 adds it, and this says whether the API stores it.",
       },
-      { n: 6, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps/{id}", body: null },
+      { n: 6, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps/{B}", body: null },
       {
         n: 7,
         arm: "spec",
@@ -143,13 +153,12 @@ export default {
         n: 8,
         arm: "spec",
         method: "PUT",
-        path: "/tailnet/{T}/oauth-apps/{id}",
+        path: "/tailnet/{T}/oauth-apps/{B}",
         body: { name: "yaw-probe-c9-b2", redirectURIs: ["https://example.com/yaw-probe/callback2"] },
-        optional: true,
         expect: "Does an update endpoint exist at all, and is it PUT? PR34 (tailscale_update_oauth_app) depends on it.",
-        note: "Optional only in that a 404/405 here is an answer, not a failure: if this 404s or 405s, PR34 cannot be a read-modify-write and must be dropped or redesigned.",
+        note: "A 404/405 here is an answer, not a failure: if this 404s or 405s, PR34 cannot be a read-modify-write and must be dropped or redesigned. Not `optional` -- PR34 needs this answer -- and it updates app B (step 5), never the app step 7 may or may not have made.",
       },
-      { n: 9, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps/{id}", body: null, optional: true },
+      { n: 9, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps/{B}", body: null },
       {
         n: 10,
         arm: "cleanup",

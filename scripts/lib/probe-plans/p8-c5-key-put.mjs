@@ -1,6 +1,19 @@
 import { del, get, PATTERNS, post, put } from "./_shared.mjs";
 
 /**
+ * The subject the federated arm's credential trusts. It must name a GitHub
+ * repository nobody outside Yaw Labs can create: the issuer is GitHub Actions'
+ * public OIDC issuer, so ANY workflow in a repository matching this subject
+ * could exchange its token for this credential while it exists. The previous
+ * `repo:yaw-probe/none:*` named a GitHub account that does not exist, which
+ * anyone could register and then claim the credential with. `YawLabs` is the
+ * organization this repository lives under, so only its owners could create
+ * `yaw-probe-nonexistent` -- and the step is attested-target only as well, so
+ * the credential never exists on a tailnet this harness did not provision.
+ */
+const FEDERATED_SUBJECT = "repo:YawLabs/yaw-probe-nonexistent:*";
+
+/**
  * P8 -- does PUT keys/{id} need keyType, and does a sparse body merge or
  * replace?
  *
@@ -171,9 +184,13 @@ export default {
           keyType: "federated",
           scopes: ["devices:read"],
           issuer: "https://token.actions.githubusercontent.com",
-          subject: "repo:yaw-probe/none:*",
+          subject: FEDERATED_SUBJECT,
         },
         optional: true,
+        // Never on a real tailnet: a credential trusting an external issuer is
+        // not something to mint where the harness cannot vouch for teardown.
+        // Steps 15-16 address {F}, so they skip as unfilled when this does.
+        requires: { attestedTarget: true },
         tool: {
           module: "tools/keys.js",
           name: "tailscale_create_key",
@@ -181,7 +198,7 @@ export default {
             keyType: "federated",
             scopes: ["devices:read"],
             issuer: "https://token.actions.githubusercontent.com",
-            subject: "repo:yaw-probe/none:*",
+            subject: FEDERATED_SUBJECT,
           },
         },
         registers: "id",

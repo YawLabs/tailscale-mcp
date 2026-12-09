@@ -54,6 +54,9 @@
  *             captures what it actually emitted and the runner flags a mismatch.
  *   requires  { attestedTarget?, targetKind?, flag? } -- a step the runner skips
  *             (and says it skipped) rather than running on the wrong target
+ *   optional  true: sent only by `run --with-optional`, skipped (and the skip
+ *             printed) otherwise. Not a way to say "a 4xx here is an answer"
+ *             -- every arm's 4xx is an answer.
  *   undo      { method, path, body? } -- journalled once the response is in
  *   abortUnlessStatus  a precheck's required status. Anything else ends the
  *             plan, its cleanup steps included (P6)

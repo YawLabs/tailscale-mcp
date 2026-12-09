@@ -2,16 +2,17 @@
  * The recording fetch wrapper for the live shape probe harness.
  *
  * It exists because apiRequest collapses an error body through
- * extractErrorMessage (api.ts:350-365, :816-822), so the raw 400 -- exactly
- * what the hand-built mocks in handlers.test.ts never had -- would be lost if
- * the harness only kept the handler's return value. Every fixture therefore
- * stores BOTH `wire` (what crossed the socket) and `envelope` (what an agent
- * sees today).
+ * extractErrorMessage (api.ts), so the raw 400 -- exactly what the hand-built
+ * mocks in handlers.test.ts never had -- would be lost if the harness only
+ * kept the handler's return value. Every fixture therefore stores BOTH the
+ * wire exchange -- `request`, `response` and `transportError` for the final
+ * attempt, and `attempts` for every one -- and `envelope`, what an agent sees
+ * today.
  *
  * Three things it does that are not obvious:
  *
- *  - It records EVERY attempt. api.ts retries GET/PUT/DELETE on 429 and on
- *    transport errors (api.ts:34, :701-768), up to four times, so a single
+ *  - It records EVERY attempt. apiRequest retries GET/PUT/DELETE on a
+ *    retryable status and on transport errors, up to four times, so a single
  *    logical request can hit the wire repeatedly. The fixture keeps them all
  *    and names the last one as the observation.
  *  - Redaction is deny-by-default and runs before anything reaches disk, so a
@@ -291,9 +292,18 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
  * `{cntrl-id-N}`. `idMap` makes N stable across every string one recorder
  * scrubs, so a fixture still shows that step 3's key is the one step 2 created
  * without naming it. Without one, numbering restarts per call.
+ *
+ * `literals` is a list of `[value, placeholder]` pairs for operator-supplied
+ * values no pattern can recognise -- the P7 webhook sinks (TS_PROBE_SINK_A/_B),
+ * which are URLs and passed through every rule below verbatim. They are
+ * replaced FIRST, before the email and ts.net rules can rewrite part of a URL
+ * and leave the rest unmatchable.
  */
-export function scrubString(value, { tailnetId, forbidden = [], idMap = new Map() } = {}) {
+export function scrubString(value, { tailnetId, forbidden = [], literals = [], idMap = new Map() } = {}) {
   let out = String(value);
+  for (const [literal, placeholder] of literals) {
+    if (literal) out = replaceAllLiteral(out, literal, placeholder);
+  }
   out = out.replace(BEARER_RE, (_m, scheme) => `${scheme} <redacted:credential>`);
   out = out.replace(TSKEY_RE, "<redacted:tskey>");
   out = out.replace(EMAIL_RE, "user@example.com");
@@ -636,6 +646,7 @@ export function createRecorder({
   guard,
   tailnetId,
   forbidden = [],
+  literals = [],
   targetKind,
   credentialKind,
   pinnedBuildVersion,
@@ -648,7 +659,7 @@ export function createRecorder({
 }) {
   // One id map for the recorder's lifetime, so a control-plane id gets the same
   // placeholder in every request, response and fixture it appears in.
-  const scrubOpts = { tailnetId, forbidden, idMap: new Map() };
+  const scrubOpts = { tailnetId, forbidden, literals, idMap: new Map() };
   const attempts = [];
   let installed = null;
   let lastRequestAt = 0;
@@ -750,7 +761,7 @@ export function createRecorder({
 
     /**
      * Install the wrapper on globalThis.fetch. api.ts reads the global at call
-     * time (api.ts:138, :562-567), which is the same property the unit tests
+     * time (getOAuthAccessToken, executeFetch), which is the same property the unit tests
      * stub (handlers.test.ts:69-74), so this captures the token exchange too.
      */
     install(target = globalThis) {
@@ -846,7 +857,10 @@ export function createRecorder({
           openapiSha256: sha256File(openapiPath),
           countsOnly,
         },
-        tool,
+        // Through the same redaction as every other document: the input is the
+        // plan's, but a plan can name a tailnet, a domain or a sink in it, and
+        // this field was the one place a fixture wrote a string unscrubbed.
+        tool: tool === null || tool === undefined ? null : redactValue(tool, scrubOpts).value,
         request: final?.request ?? null,
         response: final?.response ?? null,
         transportError: final?.transportError ?? null,
