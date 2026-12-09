@@ -9,12 +9,12 @@
     "id": "1200816695"
   },
   "websiteUrl": "https://yaw.sh/mcp-servers/tailscale-mcp/",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@yawlabs/tailscale-mcp",
-      "version": "0.26.0",
+      "version": "0.27.0",
       "transport": {
         "type": "stdio"
       }

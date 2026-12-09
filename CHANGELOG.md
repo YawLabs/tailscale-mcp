@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] -- 2026-12-09
+
 ### Changed
 - `tailscale_rotate_webhook_secret` and `tailscale_set_log_stream_config` are now in the `TAILSCALE_REQUIRE_APPROVAL` forced-approval set (9 -> 11 tools): rotating invalidates the old webhook secret and setting a log stream overwrites the previous destination's credentials, and neither can be undone.
 - `release.sh` requires `MCP_REGISTRY_TOKEN` to be a classic personal access token (`ghp_...`) with `read:org` and checks it in pre-flight, before anything is published. The MCP Registry no longer accepts the gh CLI's OAuth token, and a device-flow login cannot publish under an organization namespace. `mcp-publisher` is pinned to 1.8.23, cached per OS/arch with a verified hash sidecar, and ARM64 Windows gets the arm64 build.
