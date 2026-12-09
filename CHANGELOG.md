@@ -23,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `tailscale_rotate_webhook_secret` and `tailscale_set_log_stream_config` are now in the `TAILSCALE_REQUIRE_APPROVAL` forced-approval set (9 -> 11 tools): rotating invalidates the old webhook secret and setting a log stream overwrites the previous destination's credentials, and neither can be undone.
+- `release.sh` requires `MCP_REGISTRY_TOKEN` to be a classic personal access token (`ghp_...`) with `read:org` and checks it in pre-flight, before anything is published. The MCP Registry no longer accepts the gh CLI's OAuth token, and a device-flow login cannot publish under an organization namespace. `mcp-publisher` is pinned to 1.8.23, cached per OS/arch with a verified hash sidecar, and ARM64 Windows gets the arm64 build.
+
+### Fixed
+- `tailscale_update_tailnet_settings` now rejects `regionalRoutingOn` with an error pointing to `routeSelection: "regional-routing"`, before any request is sent. 0.26.0 removed the key from the input schema, which made the MCP SDK strip it silently, so a caller still passing it got a success without the change it asked for.
+- `tailscale_set_devices_authorized` no longer reports 400 "input invalid" when every device fails without an HTTP response (network error, timeout, request budget exhausted): 400 is now used only when every id was rejected locally, otherwise the first real HTTP status, else 0. Per-device failures rejected locally carry `local: true`; a status-0 failure without it means no response was received and the change may or may not have applied.
+- `create_key` / `update_key` descriptions state that empty or whitespace-only `description` input is treated as omitted; only input whose visible characters are all removed is an error.
+
 ## [0.26.0] -- 2026-12-08
 
 ### Changed

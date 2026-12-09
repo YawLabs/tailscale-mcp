@@ -700,15 +700,28 @@ describe("Tool handlers", () => {
       assert.equal(tool.inputSchema.safeParse({ adminConsoleSessionTimeoutMinutes: -1 }).success, false);
     });
 
-    it("no longer accepts the read-only legacy regionalRoutingOn", async () => {
+    it("rejects the read-only legacy regionalRoutingOn before any request", async () => {
       // Tailscale's spec documents regionalRoutingOn as read-only, superseded by
-      // routeSelection, so it is not part of the write schema: the schema strips
-      // it and it never reaches the PATCH body.
+      // routeSelection. The key stays in the schema so it survives parsing (a
+      // z.object strips unknown keys, which would silently drop it) and the
+      // handler refuses it, pointing at routeSelection, without sending anything.
       const { tailnetTools } = await import("./tools/tailnet.js");
       const tool = findTool(tailnetTools, "tailscale_update_tailnet_settings");
-      const parsed = tool.inputSchema.safeParse({ regionalRoutingOn: true, routeSelection: "magicroute" });
-      assert.equal(parsed.success, true);
-      assert.deepEqual(parsed.data, { routeSelection: "magicroute" });
+      let fetchCalls = 0;
+      globalThis.fetch = async () => {
+        fetchCalls++;
+        return mockFetchResponse(200, { success: true });
+      };
+      for (const regionalRoutingOn of [true, false]) {
+        const parsed = tool.inputSchema.safeParse({ regionalRoutingOn, routeSelection: "magicroute" });
+        assert.equal(parsed.success, true);
+        assert.deepEqual(parsed.data, { regionalRoutingOn, routeSelection: "magicroute" });
+        await assert.rejects(
+          () => (tool.handler as (input: Record<string, unknown>) => Promise<unknown>)(parsed.data!),
+          { message: /regionalRoutingOn[\s\S]*routeSelection: "regional-routing"/ },
+        );
+      }
+      assert.equal(fetchCalls, 0);
     });
   });
 
@@ -3184,6 +3197,66 @@ describe("Tool handlers", () => {
       assert.equal(result.ok, false);
       assert.equal(result.status, 403);
       assert.match(result.error, /All 2 device updates failed/);
+    });
+
+    it("should not report 400 when every POST fails in transport (no response, may have applied)", async () => {
+      const { deviceTools } = await import("./tools/devices.js");
+      let fetches = 0;
+      globalThis.fetch = async () => {
+        fetches++;
+        throw new TypeError("fetch failed");
+      };
+      const handler = findTool(deviceTools, "tailscale_set_devices_authorized").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean; status: number; error: string }>;
+      const result = await handler({ deviceIds: ["dev-1", "dev-2"], authorized: true });
+      assert.equal(result.ok, false);
+      // Both requests were sent and got no reply: not an input error.
+      assert.equal(result.status, 0);
+      assert.equal(fetches, 2);
+      assert.match(result.error, /All 2 device updates failed/);
+      assert.doesNotMatch(result.error, /"local":true/);
+    });
+
+    it("should not report 400 when local refusals mix with transport failures", async () => {
+      const { deviceTools } = await import("./tools/devices.js");
+      globalThis.fetch = async () => {
+        throw new TypeError("fetch failed");
+      };
+      const handler = findTool(deviceTools, "tailscale_set_devices_authorized").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean; status: number; error: string }>;
+      const result = await handler({ deviceIds: ["..", "dev-1"], authorized: true });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 0);
+      const failed = JSON.parse(result.error.replace(/^All 2 device updates failed: /, "")) as Record<
+        string,
+        { status: number; local?: boolean }
+      >;
+      assert.equal(failed[".."].local, true);
+      assert.equal(failed["dev-1"].status, 0);
+      assert.equal(failed["dev-1"].local, undefined);
+    });
+
+    it("should mark only local refusals local on partial failure", async () => {
+      const { deviceTools } = await import("./tools/devices.js");
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/device/flaky/")) throw new TypeError("fetch failed");
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(deviceTools, "tailscale_set_devices_authorized").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{
+        ok: boolean;
+        data: { succeeded: string[]; failed: Record<string, { status: number; local?: boolean }> };
+      }>;
+      const result = await handler({ deviceIds: ["good", "..", "flaky"], authorized: true });
+      assert.ok(result.ok);
+      assert.deepEqual(result.data.succeeded, ["good"]);
+      assert.deepEqual(result.data.failed[".."].local, true);
+      assert.equal(result.data.failed.flaky.status, 0);
+      assert.equal(result.data.failed.flaky.local, undefined);
     });
   });
 

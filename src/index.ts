@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { hasUsableCredentials } from "./api.js";
+import { hasUsableCredentials, isOAuthInUse } from "./api.js";
 import { CliFailure, deployAcl, validateAcl } from "./cli.js";
 import { securityOptInWarning } from "./env-flag.js";
 import { filterTools, PROFILES, parseReadonlyFlag } from "./filter.js";
@@ -516,7 +516,7 @@ if (!cliSubcommandHandled) {
     // is in use exactly when the key is unset. Telling an API-key operator to
     // "scope the OAuth client itself" names a client they do not have; an API
     // key cannot be scoped at all, so the remedy there is to switch.
-    const usingOAuth = process.env.TAILSCALE_API_KEY === undefined;
+    const usingOAuth = isOAuthInUse();
     const scopeAdvice = usingOAuth
       ? "Scope the Tailscale OAuth client itself to the areas you need -- that bound survives outside this process; this one does not. "
       : "The API key in use carries its owner's full permissions and cannot be scoped; switch to an OAuth client scoped to the areas you need -- that bound survives outside this process; this one does not. ";
