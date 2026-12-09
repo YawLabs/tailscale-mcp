@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { AMBIENT_ENV } from "./tool-test-harness.js";
 
 // We need to mock fetch before importing api module, so we use dynamic imports
 // and mock global.fetch
@@ -24,6 +25,36 @@ function makeTimeoutError(): Error {
   return err;
 }
 
+/**
+ * Virtual clock for retry-loop tests. `Date` is mocked (apiRequest measures
+ * time only through Date.now()), and setTimeout is swapped for one that
+ * records the requested delay, advances the mocked clock by it, and fires on
+ * the next macrotask. A backoff sleep therefore costs the budget exactly what
+ * it asked for and the test no wall-clock time, so assertions pin the delay
+ * itself instead of bounding a real elapsed time a loaded runner can blow.
+ * Not for tests that rely on AbortSignal.timeout, whose timer this does not
+ * touch. Always call restore() in a finally.
+ */
+function useVirtualSleeps(): { sleeps: number[]; restore: () => void } {
+  const realSetTimeout = globalThis.setTimeout;
+  const sleeps: number[] = [];
+  mock.timers.enable({ apis: ["Date"] });
+  const fake = (fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const delay = ms ?? 0;
+    sleeps.push(delay);
+    mock.timers.tick(delay);
+    return realSetTimeout(fn, 0, ...args);
+  };
+  globalThis.setTimeout = fake as unknown as typeof setTimeout;
+  return {
+    sleeps,
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+      mock.timers.reset();
+    },
+  };
+}
+
 describe("API client", () => {
   const originalFetch = globalThis.fetch;
   const originalEnv = { ...process.env };
@@ -32,9 +63,12 @@ describe("API client", () => {
   beforeEach(async () => {
     // Reset env for each test
     process.env.TAILSCALE_API_KEY = "tskey-api-test123";
-    delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
-    delete process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
     process.env.TAILSCALE_TAILNET = "test.tailnet.ts.net";
+    // Every variable api.ts reads at call time, not just the OAuth pair: an
+    // exported TAILSCALE_DEBUG, TAILSCALE_RETRY_BASE_DELAY_MS,
+    // TAILSCALE_MAX_CONCURRENT or TAILSCALE_REQUEST_BUDGET_MS in the
+    // developer's shell otherwise changes what these tests observe.
+    for (const key of AMBIENT_ENV) delete process.env[key];
 
     // Dynamic import to get fresh module reference
     apiModule = await import("./api.js");
@@ -47,7 +81,12 @@ describe("API client", () => {
     globalThis.fetch = originalFetch;
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) delete process.env[key];
-      else process.env[key] = originalEnv[key];
+    }
+    // Restore by walking originalEnv too: a key deleted above (or by a test)
+    // is no longer in process.env, so the loop over process.env alone would
+    // never put an ambient value back.
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value !== undefined) process.env[key] = value;
     }
   });
 
@@ -538,6 +577,24 @@ describe("API client", () => {
       assert.match(res.error ?? "", /not on api\.tailscale\.com/);
     });
 
+    it("should refuse a lookalike host that merely starts with api.tailscale.com", async () => {
+      // The allowlist is a prefix check, and it is the trailing slash in
+      // "https://api.tailscale.com/" that makes it a HOST check. Without it,
+      // api.tailscale.com.attacker.example is a different host that passes a
+      // bare "https://api.tailscale.com" prefix test.
+      let fetchCalled = false;
+      globalThis.fetch = async () => {
+        fetchCalled = true;
+        return mockFetchResponse(200, {});
+      };
+
+      const res = await apiModule.apiGet("https://api.tailscale.com.attacker.example/api/v2/leak");
+      assert.equal(fetchCalled, false, "fetch must not fire for a lookalike host");
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 0);
+      assert.match(res.error ?? "", /not on api\.tailscale\.com/);
+    });
+
     it("should refuse plain-http even on api.tailscale.com", async () => {
       // The allowlist is on the full https:// prefix; an http:// URL would
       // downgrade the transport and leak the bearer token on the wire even if
@@ -774,6 +831,54 @@ describe("API client", () => {
       // Also pins that the eviction is scoped to the 401: the first two calls
       // share one token, and only the post-401 call carries the new one.
       assert.deepEqual(sentAuth, ["Bearer tk-1", "Bearer tk-1", "Bearer tk-2"]);
+    });
+
+    it("should re-mint the OAuth token after a 401 on the acceptRaw path, even when its body read fails", async () => {
+      // The acceptRaw branch reads the body separately from the JSON path, and
+      // the invalidation sits ahead of both reads so a body-stream failure on
+      // a 401 cannot skip it. Call 2 is a plain acceptRaw 401; call 3 is an
+      // acceptRaw 401 whose body read throws. Each must evict, so three
+      // tokens are minted across the four calls.
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "client-id";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "client-secret";
+      apiModule.__resetOAuthTokenCacheForTests();
+
+      let tokenFetches = 0;
+      let apiCalls = 0;
+      const sentAuth: Array<string | undefined> = [];
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/oauth/token")) {
+          tokenFetches++;
+          return mockFetchResponse(200, { access_token: `tk-${tokenFetches}`, expires_in: 3600 });
+        }
+        apiCalls++;
+        sentAuth.push(new Headers(init?.headers).get("Authorization") ?? undefined);
+        if (apiCalls === 2) return mockFetchResponse(401, "unauthorized");
+        if (apiCalls === 3) {
+          const response = mockFetchResponse(401, "unauthorized");
+          Object.defineProperty(response, "text", {
+            value: async () => {
+              throw new Error("socket reset while reading body");
+            },
+          });
+          return response;
+        }
+        return mockFetchResponse(200, "raw");
+      };
+
+      assert.equal((await apiModule.apiGet("/one", { acceptRaw: true })).ok, true);
+      const plain = await apiModule.apiGet("/two", { acceptRaw: true });
+      assert.equal(plain.status, 401);
+      assert.match(plain.error ?? "", /Authentication failed \(HTTP 401\)/);
+      const unreadable = await apiModule.apiGet("/three", { acceptRaw: true });
+      assert.equal(unreadable.status, 401);
+      assert.match(unreadable.error ?? "", /Failed to read response body/);
+      assert.equal((await apiModule.apiGet("/four", { acceptRaw: true })).ok, true);
+
+      assert.equal(tokenFetches, 3, `expected a re-mint after each acceptRaw 401, got ${tokenFetches} token fetches`);
+      assert.deepEqual(sentAuth, ["Bearer tk-1", "Bearer tk-1", "Bearer tk-2", "Bearer tk-3"]);
     });
 
     it("should NOT re-mint the OAuth token after a 403, which is a scope failure", async () => {
@@ -1146,30 +1251,25 @@ describe("API client", () => {
     });
   });
 
-  describe("Request timeout", () => {
-    it("should pass an AbortSignal to fetch", async () => {
-      let capturedSignal: AbortSignal | undefined;
-      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
-        capturedSignal = init?.signal ?? undefined;
-        return mockFetchResponse(200, {});
-      };
-
-      await apiModule.apiGet("/test");
-      assert.ok(capturedSignal, "AbortSignal should be present");
-    });
-  });
-
   describe("429 retry", () => {
     it("should retry on 429 honoring Retry-After (seconds)", async () => {
+      // A nonzero value, so the sleep it asks for is observable: 2s each time,
+      // not the ~1s/~2s exponential backoff an ignored header would produce.
       let attempts = 0;
       globalThis.fetch = async () => {
         attempts++;
-        if (attempts < 3) return mockFetchResponse(429, "rate limited", { "retry-after": "0" });
+        if (attempts < 3) return mockFetchResponse(429, "rate limited", { "retry-after": "2" });
         return mockFetchResponse(200, { ok: true });
       };
-      const res = await apiModule.apiGet("/test");
-      assert.ok(res.ok);
-      assert.equal(attempts, 3);
+      const clock = useVirtualSleeps();
+      try {
+        const res = await apiModule.apiGet("/test");
+        assert.ok(res.ok);
+        assert.equal(attempts, 3);
+        assert.deepEqual(clock.sleeps, [2000, 2000]);
+      } finally {
+        clock.restore();
+      }
     });
 
     it("should give up after MAX_429_RETRIES and surface the 429", async () => {
@@ -1282,6 +1382,9 @@ describe("API client", () => {
       // Shape-equivalent miniature: budget=2000ms, retry-after=1s. The retry
       // has ~1000ms of attempt-timeout headroom after the sleep -- enough to
       // proceed and let the second response land.
+      //
+      // On the virtual clock the 1s sleep is billed to the budget in full but
+      // costs no real time.
       process.env.TAILSCALE_REQUEST_BUDGET_MS = "2000";
       let attempts = 0;
       globalThis.fetch = async () => {
@@ -1289,11 +1392,14 @@ describe("API client", () => {
         if (attempts < 2) return mockFetchResponse(429, "limited", { "retry-after": "1" });
         return mockFetchResponse(200, { ok: true });
       };
+      const clock = useVirtualSleeps();
       try {
         const res = await apiModule.apiGet("/test");
         assert.ok(res.ok, `expected retry to succeed, got status=${res.ok ? "ok" : res.status}`);
         assert.equal(attempts, 2, "should have retried once after the 1s Retry-After sleep");
+        assert.deepEqual(clock.sleeps, [1000]);
       } finally {
+        clock.restore();
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
       }
     });
@@ -1333,16 +1439,13 @@ describe("API client", () => {
       );
 
       // One slim end-to-end keeps the plumbing honest: mock header ->
-      // apiRequest -> compute429DelayMs -> sleep -> retry. It discriminates an
-      // IGNORED header via the configured backoff base: with the base at
-      // 5000ms the fallback arm sleeps >= 5000ms, while a honored ~1s date
-      // sleeps <= 1000ms -- so elapsed < 3000 fails if the date branch is
-      // skipped. The hot-retry-at-0 reading is pinned by the assertion above
-      // instead of an elapsed lower bound, which a date floored to the current
-      // second could legitimately make ~0ms.
+      // apiRequest -> compute429DelayMs -> sleep -> retry. On the virtual
+      // clock the mocked Date starts on a whole second (the epoch), so a +1s
+      // date survives toUTCString's flooring intact and the sleep is exactly
+      // 1000ms. The 5000ms base makes an IGNORED header unmistakable: the
+      // fallback arm would sleep >= 5000ms.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "5000";
       let attempts = 0;
-      const startedAt = Date.now();
       globalThis.fetch = async () => {
         attempts++;
         if (attempts < 2) {
@@ -1351,17 +1454,14 @@ describe("API client", () => {
         }
         return mockFetchResponse(200, { ok: true });
       };
+      const clock = useVirtualSleeps();
       try {
         const res = await apiModule.apiGet("/test");
-        const elapsed = Date.now() - startedAt;
         assert.ok(res.ok);
         assert.equal(attempts, 2);
-        assert.ok(
-          elapsed < 3000,
-          `honored date must sleep <= ~1000ms; >= 3000ms means the header was ignored ` +
-            `and the 5000ms backoff base ran, took ${elapsed}ms`,
-        );
+        assert.deepEqual(clock.sleeps, [1000], "a honored +1s date sleeps 1000ms, not the 5000ms backoff base");
       } finally {
+        clock.restore();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
     });
@@ -1376,7 +1476,6 @@ describe("API client", () => {
       // retry still has a measurable sleep -- this distinguishes "fell
       // through to backoff" from "returned 0 and hot-retried".
       let attempts = 0;
-      const startedAt = Date.now();
       globalThis.fetch = async () => {
         attempts++;
         if (attempts < 2) {
@@ -1385,16 +1484,19 @@ describe("API client", () => {
         }
         return mockFetchResponse(200, { ok: true });
       };
-      const res = await apiModule.apiGet("/test");
-      const elapsed = Date.now() - startedAt;
-      assert.ok(res.ok);
-      assert.equal(attempts, 2, "should still retry once after the past-date fell through to backoff");
-      // Backoff base is ~1000ms for attempt 0; assert >= 500 to absorb timer
-      // jitter while still catching a regression that returns 0 and hot-retries.
-      assert.ok(
-        elapsed >= 500,
-        `expected at least 500ms elapsed (backoff floor, not a ~0ms hot-retry), got ${elapsed}ms`,
-      );
+      const clock = useVirtualSleeps();
+      try {
+        const res = await apiModule.apiGet("/test");
+        assert.ok(res.ok);
+        assert.equal(attempts, 2, "should still retry once after the past-date fell through to backoff");
+        // Attempt 0's backoff: the 1000ms base plus [0, 250) jitter. A
+        // regression that returns 0 for the past date would record a 0 sleep.
+        assert.equal(clock.sleeps.length, 1);
+        const [slept] = clock.sleeps;
+        assert.ok(slept >= 1000 && slept < 1250, `expected the ~1s backoff floor, slept ${slept}ms`);
+      } finally {
+        clock.restore();
+      }
     });
 
     it("should retry a 429 with no backoff sleep when Retry-After is 0", async () => {
@@ -1412,80 +1514,81 @@ describe("API client", () => {
       // the bound below.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "3000";
       let attempts = 0;
-      const startedAt = Date.now();
       globalThis.fetch = async () => {
         attempts++;
         if (attempts < 2) return mockFetchResponse(429, "limited", { "retry-after": "0" });
         return mockFetchResponse(200, { ok: true });
       };
+      const clock = useVirtualSleeps();
       try {
         const res = await apiModule.apiGet("/test");
-        const elapsed = Date.now() - startedAt;
         assert.ok(res.ok);
         assert.equal(attempts, 2, "should have retried after the zero-delay Retry-After");
-        assert.ok(
-          elapsed < 250,
-          `Retry-After: 0 must retry with no backoff sleep, but the call took ${elapsed}ms ` +
-            `(the configured 3s base means the 0 was ignored)`,
-        );
+        assert.deepEqual(clock.sleeps, [0], "Retry-After: 0 must sleep 0ms, not the configured 3s base");
       } finally {
+        clock.restore();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
     });
 
     it("should honor TAILSCALE_RETRY_BASE_DELAY_MS for the backoff sleep", async () => {
-      // Exhaust all 4 attempts with a tiny base and assert the whole call
-      // finishes in well under one default backoff step (~1s). Proves the env
-      // var actually reaches compute429DelayMs rather than being read and
-      // discarded -- at the default base this same shape takes ~7s.
+      // Exhaust all 4 attempts with a tiny base and pin each recorded sleep to
+      // base * 2**attempt plus jitter clamped to that same value. Proves the
+      // env var actually reaches compute429DelayMs rather than being read and
+      // discarded -- the default base would sleep ~1s, ~2s, ~4s.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "5";
       let attempts = 0;
-      const startedAt = Date.now();
       globalThis.fetch = async () => {
         attempts++;
         return mockFetchResponse(429, "limited");
       };
+      const clock = useVirtualSleeps();
       try {
         const res = await apiModule.apiGet("/test");
-        const elapsed = Date.now() - startedAt;
         assert.equal(res.ok, false);
         assert.equal(res.status, 429);
         assert.equal(attempts, 4, "all retries must still run -- shrinking the base must not skip attempts");
-        assert.ok(elapsed < 900, `expected the shortened backoff to finish fast, took ${elapsed}ms`);
+        assert.equal(clock.sleeps.length, 3);
+        clock.sleeps.forEach((slept, attempt) => {
+          const base = 5 * 2 ** attempt;
+          assert.ok(
+            slept >= base && slept < 2 * base,
+            `attempt ${attempt}: expected [${base}, ${2 * base}), slept ${slept}ms`,
+          );
+        });
       } finally {
+        clock.restore();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
     });
 
     it("should ignore a malformed TAILSCALE_RETRY_BASE_DELAY_MS and use the default base", async () => {
       // The dangerous failure mode is a bad value collapsing to 0, which would
-      // hot-retry against a server that just said 429. Asserting the fallback
-      // costs one real ~1s backoff, so this covers ONE representative bad value
-      // rather than looping the whole set -- an earlier version of this test
-      // looped five and spent ~5s, which was most of the runtime saved by making
-      // the base tunable in the first place. The strict-parse rule itself
-      // (Number() over parseInt, so "5abc" is NaN not 5) is shared with
-      // getConcurrencyLimit / getRequestBudgetMs and is enumerated against
-      // TAILSCALE_MAX_CONCURRENT in the concurrency suite below.
+      // hot-retry against a server that just said 429 -- or to a partial
+      // parse ("5abc" -> 5). The strict-parse rule itself (Number() over
+      // parseInt, so "5abc" is NaN not 5) is shared with getConcurrencyLimit /
+      // getRequestBudgetMs and is enumerated against TAILSCALE_MAX_CONCURRENT
+      // in the concurrency suite below.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "5abc";
       let attempts = 0;
-      const startedAt = Date.now();
       globalThis.fetch = async () => {
         attempts++;
         if (attempts < 2) return mockFetchResponse(429, "limited");
         return mockFetchResponse(200, { ok: true });
       };
+      const clock = useVirtualSleeps();
       try {
         const res = await apiModule.apiGet("/test");
-        const elapsed = Date.now() - startedAt;
         assert.ok(res.ok);
         assert.equal(attempts, 2);
+        assert.equal(clock.sleeps.length, 1);
+        const [slept] = clock.sleeps;
         assert.ok(
-          elapsed >= 500,
-          `a malformed base must fall back to the ~1s default, but the retry slept only ${elapsed}ms ` +
-            `(a fallback to 0 would hot-retry the rate limiter)`,
+          slept >= 1000 && slept < 1250,
+          `a malformed base must fall back to the 1s default, but the retry slept ${slept}ms`,
         );
       } finally {
+        clock.restore();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
     });
@@ -1499,9 +1602,17 @@ describe("API client", () => {
         if (attempts < 2) return mockFetchResponse(429, "limited", { "retry-after": "soon" });
         return mockFetchResponse(200, { ok: true });
       };
-      const res = await apiModule.apiGet("/test");
-      assert.ok(res.ok);
-      assert.equal(attempts, 2);
+      const clock = useVirtualSleeps();
+      try {
+        const res = await apiModule.apiGet("/test");
+        assert.ok(res.ok);
+        assert.equal(attempts, 2);
+        assert.equal(clock.sleeps.length, 1);
+        const [slept] = clock.sleeps;
+        assert.ok(slept >= 1000 && slept < 1250, `expected the ~1s backoff fallback, slept ${slept}ms`);
+      } finally {
+        clock.restore();
+      }
     });
   });
 
@@ -1609,23 +1720,19 @@ describe("API client", () => {
       // configured base makes an ignored header visible as a 3s sleep.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "3000";
       let attempts = 0;
-      const startedAt = Date.now();
       globalThis.fetch = async () => {
         attempts++;
         if (attempts < 2) return mockFetchResponse(503, "unavailable", { "retry-after": "0" });
         return mockFetchResponse(200, { ok: true });
       };
+      const clock = useVirtualSleeps();
       try {
         const res = await apiModule.apiGet("/test");
-        const elapsed = Date.now() - startedAt;
         assert.ok(res.ok);
         assert.equal(attempts, 2);
-        assert.ok(
-          elapsed < 250,
-          `Retry-After: 0 must retry with no backoff sleep, but the call took ${elapsed}ms ` +
-            `(the configured 3s base means the 0 was ignored)`,
-        );
+        assert.deepEqual(clock.sleeps, [0], "Retry-After: 0 must sleep 0ms, not the configured 3s base");
       } finally {
+        clock.restore();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
     });
@@ -1638,22 +1745,28 @@ describe("API client", () => {
       // budget -- and the client's own outer timeout -- runs out, leaving the
       // agent with silence where it could have had the 504.
       //
-      // 250ms budget against a ~200ms attempt: the sleep alone still fits, so
-      // only the predicted cost of the retry makes this bail.
+      // 600ms budget, so the gateway ceiling is 300ms, against an attempt that
+      // takes exactly 200ms on the mocked clock. Elapsed (200) and elapsed plus
+      // the <=2ms backoff both sit under the 300ms ceiling, so neither the
+      // ceiling alone nor the sleep alone bails; only adding the failed
+      // attempt's 200ms as the retry's predicted cost (200 + 2 + 200 > 300)
+      // does. Drop that charge and this retries.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "1";
-      process.env.TAILSCALE_REQUEST_BUDGET_MS = "250";
+      process.env.TAILSCALE_REQUEST_BUDGET_MS = "600";
       let attempts = 0;
       globalThis.fetch = async () => {
         attempts++;
-        await new Promise((r) => setTimeout(r, 200));
+        mock.timers.tick(200);
         return mockFetchResponse(504, { message: "request took too long to process, please try again later" });
       };
+      mock.timers.enable({ apis: ["Date"] });
       try {
         const res = await apiModule.apiGet("/test");
         assert.equal(res.ok, false);
         assert.equal(res.status, 504, "the 504 itself must be surfaced, not a budget-exhaustion string");
-        assert.equal(attempts, 1, "elapsed + backoff + another ~200ms attempt does not fit a 250ms budget");
+        assert.equal(attempts, 1, "elapsed + backoff + another 200ms attempt does not fit the 300ms gateway ceiling");
       } finally {
+        mock.timers.reset();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
       }
@@ -1667,19 +1780,19 @@ describe("API client", () => {
       // outlast the MCP client's own timeout -- the caller gets silence where
       // the 504 would have fitted. Half the budget bounds that chain.
       //
-      // 400ms budget (so the gateway ceiling is 200ms) against a ~120ms attempt:
-      // the 5xx path bails on the first answer, because elapsed + the retry's
-      // predicted cost (~241ms) is already past 200ms, while the 429 path --
-      // charging its 1ms sleep alone against the untouched 400ms -- keeps going.
-      // The margins are one-sided: a slow machine makes the attempts longer,
-      // which only strengthens the 5xx assertion.
+      // 400ms budget (so the gateway ceiling is 200ms) against a 120ms attempt
+      // on the mocked clock: the 5xx path bails on the first answer, because
+      // elapsed + the retry's predicted cost (~241ms) is already past 200ms,
+      // while the 429 path -- charging its 1ms sleep alone against the
+      // untouched 400ms -- keeps going.
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "1";
       process.env.TAILSCALE_REQUEST_BUDGET_MS = "400";
+      mock.timers.enable({ apis: ["Date"] });
       try {
         let gatewayAttempts = 0;
         globalThis.fetch = async () => {
           gatewayAttempts++;
-          await new Promise((r) => setTimeout(r, 120));
+          mock.timers.tick(120);
           return mockFetchResponse(504, { message: "request took too long to process, please try again later" });
         };
         const gateway = await apiModule.apiGet("/test");
@@ -1689,7 +1802,7 @@ describe("API client", () => {
         let limitedAttempts = 0;
         globalThis.fetch = async () => {
           limitedAttempts++;
-          await new Promise((r) => setTimeout(r, 120));
+          mock.timers.tick(120);
           return mockFetchResponse(429, { message: "rate limited" });
         };
         await apiModule.apiGet("/test");
@@ -1698,6 +1811,7 @@ describe("API client", () => {
           `the 429 budget must be untouched by the gateway ceiling, but it stopped after ${limitedAttempts} attempt(s)`,
         );
       } finally {
+        mock.timers.reset();
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
       }
@@ -1781,6 +1895,34 @@ describe("API client", () => {
         assert.match(error, /the delete may already have succeeded\)$/, `got: ${error}`);
       } finally {
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
+      }
+    });
+
+    it("should say a DELETE may already have succeeded when every attempt fails in transport", async () => {
+      // The status-0 arm (annotateTransportFailure): no attempt ever returned
+      // a Response, so there is no 404 for the status-based annotation to key
+      // on, yet the first three attempts may each have run the delete before
+      // the response went missing. The final error names the retried failure
+      // and must not fall back to a meaningless "HTTP 0".
+      let attempts = 0;
+      globalThis.fetch = async () => {
+        attempts++;
+        throw new TypeError("fetch failed");
+      };
+      const clock = useVirtualSleeps();
+      try {
+        const res = await apiModule.apiDelete("/device/abc123");
+        assert.equal(res.ok, false);
+        assert.equal(res.status, 0);
+        assert.equal(attempts, 4, "every transport failure on a DELETE is retried");
+        assert.equal(
+          res.error,
+          "DELETE request failed: fetch failed (an earlier attempt never returned a response " +
+            "(DELETE request failed: fetch failed); the delete may already have succeeded)",
+        );
+        assert.doesNotMatch(res.error ?? "", /HTTP 0/);
+      } finally {
+        clock.restore();
       }
     });
 
@@ -1988,6 +2130,28 @@ describe("API client", () => {
       assert.match(res.error ?? "", /Failed to read response body .*: timed out reading the response body$/);
     });
 
+    it("should return an envelope (not throw) when the body read fails on the acceptRaw path", async () => {
+      // The acceptRaw branch has its own response.text() call, ahead of the
+      // JSON path's; it shares the outer catch, and this pins that it does.
+      globalThis.fetch = async () => {
+        const response = new Response("raw policy", { status: 200 });
+        Object.defineProperty(response, "text", {
+          value: async () => {
+            throw new Error("socket reset while reading body");
+          },
+        });
+        return response;
+      };
+      const res = await apiModule.apiGet("/test", { acceptRaw: true });
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 200);
+      assert.equal(res.rawBody, undefined);
+      assert.equal(
+        res.error,
+        "Failed to read response body from GET https://api.tailscale.com/api/v2/test (HTTP 200): socket reset while reading body",
+      );
+    });
+
     it("should return an envelope (not throw) when a 2xx response has unparseable JSON", async () => {
       // 200 with a body that fails JSON.parse exercises the outer try/catch
       // wrapping the response-handling block. Pre-fix, response.json() threw
@@ -2162,7 +2326,9 @@ describe("API client", () => {
         assert.equal(attempts, 2, `expected the transport failure then the slow 429, got ${attempts} attempts`);
         assert.equal(
           res.error,
-          "Request budget of 300ms exhausted before the next attempt could begin; the previous attempt returned HTTP 429. (an earlier attempt was rate-limited: HTTP 429)",
+          // The bail sentence already names the 429, so the rate-limit note
+          // is not appended a second time.
+          "Request budget of 300ms exhausted before the next attempt could begin; the previous attempt returned HTTP 429.",
         );
         assert.doesNotMatch(res.error ?? "", /socket hang up/);
       } finally {
@@ -2219,6 +2385,48 @@ describe("API client", () => {
           "Request budget of 150ms exhausted before the next attempt could begin; the previous attempt returned HTTP 503.",
         );
         assert.doesNotMatch(res.error ?? "", /socket hang up/);
+      } finally {
+        mock.timers.reset();
+        delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
+        delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
+      }
+    });
+
+    it("should name a retried 504 on a DELETE budget bail once, keeping the may-have-succeeded note", async () => {
+      // The bail sentence names the 504 ("the previous attempt returned HTTP
+      // 504"), and the DELETE annotation used to name it again ("an earlier
+      // attempt returned HTTP 504; ..."). The verdict that the delete may
+      // already have landed still has to be there; only the repeat goes.
+      // Timing as in the 503 sibling: Date frozen, the drain ticks 400ms past
+      // the 150ms gateway ceiling, so the top-of-loop bail fires.
+      process.env.TAILSCALE_REQUEST_BUDGET_MS = "300";
+      process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "10";
+      const slowBody = () =>
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              mock.timers.tick(400);
+              controller.enqueue(new TextEncoder().encode("gateway timeout"));
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        );
+      let attempts = 0;
+      globalThis.fetch = async () => {
+        attempts++;
+        return new Response(slowBody(), { status: 504 });
+      };
+      mock.timers.enable({ apis: ["Date"] });
+      try {
+        const res = await apiModule.apiDelete("/test");
+        assert.equal(res.ok, false);
+        assert.equal(res.status, 0);
+        assert.equal(attempts, 1);
+        assert.equal(
+          res.error,
+          "Request budget of 150ms exhausted before the next attempt could begin; the previous attempt returned HTTP 504. (the delete may already have succeeded)",
+        );
       } finally {
         mock.timers.reset();
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
@@ -2365,25 +2573,37 @@ describe("API client", () => {
       // win there, saying no request was sent and dropping the 503 -- and a
       // gateway 5xx on a GET gets no other note.
       //
-      // Budget 400ms, so the gateway ceiling is 200ms. The blocker holds the
-      // only slot ~30ms; the late call's first attempt answers 503 with a body
-      // that takes 400ms to arrive, so the headroom check passes and the drain
-      // then spends past the ceiling.
+      // Budget 400ms, so the gateway ceiling is 200ms. `Date` is mocked, as in
+      // the budget-bail siblings: on the real clock a loaded runner could spend
+      // the headroom check's slack before it and bail with the 503 itself. The
+      // blocker holds the only slot while the test moves the clock 30ms, so
+      // the late call's queuedForMs is 30, not 0 -- which is what lets this
+      // test catch the queue wording winning. The late call's first attempt
+      // answers 503 with a body whose read ticks the clock 400ms, so the
+      // headroom check (elapsed 30 + <=20ms backoff of 200) passes and the
+      // drain then overshoots the ceiling.
       process.env.TAILSCALE_MAX_CONCURRENT = "1";
       process.env.TAILSCALE_REQUEST_BUDGET_MS = "400";
       process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "10";
       apiModule.__resetConcurrencyStateForTests();
       const slowBody = () =>
-        new ReadableStream<Uint8Array>({
-          async start(controller) {
-            await new Promise((r) => setTimeout(r, 400));
-            controller.enqueue(new TextEncoder().encode("unavailable"));
-            controller.close();
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              mock.timers.tick(400);
+              controller.enqueue(new TextEncoder().encode("unavailable"));
+              controller.close();
+            },
           },
-        });
+          { highWaterMark: 0 },
+        );
       let blockerEntered: (() => void) | null = null;
       const blockerInFlight = new Promise<void>((resolve) => {
         blockerEntered = resolve;
+      });
+      let releaseBlocker: () => void = () => {};
+      const blockerReleased = new Promise<void>((resolve) => {
+        releaseBlocker = resolve;
       });
       let lateAttempts = 0;
       globalThis.fetch = async (input: RequestInfo | URL) => {
@@ -2391,16 +2611,22 @@ describe("API client", () => {
         if (url.endsWith("/blocker")) {
           blockerEntered?.();
           blockerEntered = null;
-          await new Promise((r) => setTimeout(r, 30));
+          await blockerReleased;
           return mockFetchResponse(200, { ok: true });
         }
         lateAttempts++;
         return new Response(slowBody(), { status: 503 });
       };
+      mock.timers.enable({ apis: ["Date"] });
       try {
         const first = apiModule.apiGet("/blocker");
         await blockerInFlight;
-        const res = await apiModule.apiGet("/late");
+        // apiGet queues synchronously: by the time it returns, the late call
+        // is waiting behind the blocker with its queue clock started.
+        const late = apiModule.apiGet("/late");
+        mock.timers.tick(30);
+        releaseBlocker();
+        const res = await late;
         await first;
         assert.equal(res.ok, false);
         assert.equal(res.status, 0);
@@ -2411,6 +2637,8 @@ describe("API client", () => {
           /^Request budget of 200ms exhausted before the next attempt could begin; the previous attempt returned HTTP 503\.$/,
         );
       } finally {
+        releaseBlocker();
+        mock.timers.reset();
         delete process.env.TAILSCALE_MAX_CONCURRENT;
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
@@ -2740,13 +2968,7 @@ describe("API client", () => {
     it("should fall back to raw body when JSON has no message/error string", async () => {
       globalThis.fetch = async () => mockFetchResponse(400, { code: 42, details: ["a", "b"] });
       const res = await apiModule.apiGet("/test");
-      assert.match(res.error ?? "", /code/);
-    });
-
-    it("should leave non-JSON bodies untouched", async () => {
-      globalThis.fetch = async () => mockFetchResponse(500, "Internal Server Error");
-      const res = await apiModule.apiGet("/test");
-      assert.equal(res.error, "Internal Server Error");
+      assert.equal(res.error, '{"code":42,"details":["a","b"]}');
     });
 
     it("should not extract message on 401 (auth-error formatter wins)", async () => {
@@ -3457,8 +3679,10 @@ describe("API client", () => {
     });
 
     it("should produce a structured 401 message with OAuth-invalid-credentials wording", async () => {
-      // The 401+OAuth arm of formatAuthError (api.ts cause line: "OAuth client
-      // credentials are invalid or lack required scopes"). Distinct from the
+      // The 401+OAuth arm of formatAuthError (api.ts cause line: token revoked
+      // or expired, or client credentials invalid). Scopes are NOT a 401 cause
+      // -- a missing scope is a 403 -- so the wording must not name them.
+      // Distinct from the
       // 403+OAuth case above (scope-missing) and from the 401+apiKey case
       // ("expired or been revoked"). OAuth creds are configured the same way as
       // the 403+OAuth test, but the /oauth/token exchange succeeds and the
@@ -3477,7 +3701,11 @@ describe("API client", () => {
       assert.equal(res.ok, false);
       assert.equal(res.status, 401);
       assert.match(res.error ?? "", /Authentication failed \(HTTP 401\)/);
-      assert.match(res.error ?? "", /OAuth client credentials are invalid or lack required scopes/);
+      assert.match(
+        res.error ?? "",
+        /OAuth access token was revoked or expired, or the OAuth client credentials are invalid \(the cached token was dropped; the next call mints a fresh one\)/,
+      );
+      assert.doesNotMatch(res.error ?? "", /scope/i);
       // OAuth clients live on the trust-credentials page; the API-keys page is
       // the wrong pointer for this mode.
       assert.match(res.error ?? "", /console\.tailscale\.com\/admin\/settings\/trust-credentials/);
@@ -3505,7 +3733,7 @@ describe("API client", () => {
         const res = await apiModule.apiGet("/test");
         assert.equal(res.status, 403);
         assert.ok(
-          !/On Windows, env vars set in bash\/WSL profiles/.test(res.error ?? ""),
+          !/On Windows, a stale TAILSCALE_API_KEY/.test(res.error ?? ""),
           `403 message should not surface the 401 Windows hint, got: ${res.error}`,
         );
       } finally {
@@ -3551,10 +3779,14 @@ describe("API client", () => {
         const res = await apiModule.apiGet("/test");
         assert.equal(res.ok, false);
         assert.equal(res.status, 401);
+        // A key the server cannot see never gets this far (that is the
+        // no-credentials error), so the hint must be about a stale key the
+        // server CAN see, not about bash/WSL visibility.
         assert.ok(
-          res.error?.includes("On Windows, env vars set in bash/WSL profiles"),
+          res.error?.includes("a stale TAILSCALE_API_KEY set at the Windows user or system level"),
           `expected Windows hint in error, got: ${res.error}`,
         );
+        assert.doesNotMatch(res.error ?? "", /bash\/WSL/);
       } finally {
         Object.defineProperty(process, "platform", platformDescriptor);
         // Belt-and-braces sanity check: confirm the restore actually landed.

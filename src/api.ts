@@ -529,7 +529,7 @@ function formatAuthError(status: 401 | 403, apiBody: string): string {
   const cause =
     status === 401
       ? usingOAuth
-        ? "  - OAuth client credentials are invalid or lack required scopes"
+        ? "  - OAuth access token was revoked or expired, or the OAuth client credentials are invalid (the cached token was dropped; the next call mints a fresh one)"
         : "  - API key has expired or been revoked"
       : usingOAuth
         ? `  - OAuth client is missing a scope required for this endpoint (scopes per tool group: README, "${OAUTH_SCOPE_TABLE_HEADING}")`
@@ -539,11 +539,15 @@ function formatAuthError(status: 401 | 403, apiBody: string): string {
 
   if (status === 401 && process.platform === "win32" && !usingOAuth) {
     lines.push(
-      "  - On Windows, env vars set in bash/WSL profiles are not visible to MCP servers launched via cmd",
+      // A key the server cannot see at all never reaches a 401 -- it fails
+      // earlier with the no-credentials error. What does reach one on Windows is
+      // a stale key the server DOES see: an old TAILSCALE_API_KEY at the Windows
+      // user or system level (or in .mcp.json) shadowing the one just updated.
+      "  - On Windows, a stale TAILSCALE_API_KEY set at the Windows user or system level may be overriding the one you updated",
       "",
       "Fix options:",
-      '  1. Add "env": {"TAILSCALE_API_KEY": "tskey-api-..."} to your .mcp.json',
-      "  2. Set TAILSCALE_API_KEY as a Windows user environment variable (System Properties > Environment Variables)",
+      '  1. Put the current key in your .mcp.json: "env": {"TAILSCALE_API_KEY": "tskey-api-..."}',
+      "  2. Update or remove the old TAILSCALE_API_KEY under System Properties > Environment Variables (both user and system), then restart the MCP client",
     );
   }
 
@@ -1133,15 +1137,21 @@ function annotateAmbiguousDelete(
   method: string,
   priorGatewayStatus: number | undefined,
   priorTransportError: string | undefined,
+  gatewayStatusNamed = false,
 ): string {
   if (status !== 404 && status !== 0) return error;
   if (method.toUpperCase() !== "DELETE") return error;
+  if (priorGatewayStatus === undefined && priorTransportError === undefined) return error;
   const causes: string[] = [];
-  if (priorGatewayStatus !== undefined) causes.push(`returned HTTP ${priorGatewayStatus}`);
+  // `gatewayStatusNamed`: the error already says "the previous attempt returned
+  // HTTP <that status>" (a budget bail after the retry decision), so repeating
+  // it as a cause would read twice. The ambiguity verdict still applies.
+  if (priorGatewayStatus !== undefined && !gatewayStatusNamed) causes.push(`returned HTTP ${priorGatewayStatus}`);
   if (priorTransportError !== undefined) causes.push(`never returned a response (${priorTransportError})`);
-  if (causes.length === 0) return error;
+  const base = error || `HTTP ${status}`;
+  if (causes.length === 0) return `${base} (the delete may already have succeeded)`;
   const subject = causes.length > 1 ? "earlier attempts" : "an earlier attempt";
-  return `${error || `HTTP ${status}`} (${subject} ${causes.join(" and ")}; the delete may already have succeeded)`;
+  return `${base} (${subject} ${causes.join(" and ")}; the delete may already have succeeded)`;
 }
 
 /**
@@ -1166,10 +1176,11 @@ function annotateTransportFailure(
   method: string,
   priorGatewayStatus: number | undefined,
   priorTransportError: string | undefined,
+  gatewayStatusNamed = false,
 ): string {
   if (method.toUpperCase() !== "DELETE") return error;
   if (priorGatewayStatus === undefined && priorTransportError === undefined) return error;
-  return annotateAmbiguousDelete(error, 0, method, priorGatewayStatus, priorTransportError);
+  return annotateAmbiguousDelete(error, 0, method, priorGatewayStatus, priorTransportError, gatewayStatusNamed);
 }
 
 export async function apiRequest<T = unknown>(
@@ -1311,19 +1322,24 @@ export async function apiRequest<T = unknown>(
       // on the first attempt; now they're honored.
       const remaining = budgetMs - (Date.now() - startedAt);
       if (remaining <= 0) {
+        // `res` is set only once an earlier attempt of this call got a
+        // Response it retried past, so it doubles as "a request was sent".
+        // describeBudgetExhaustion names that status only when no later
+        // transport failure superseded it (lastTransportError is cleared on
+        // every Response); the notes appended below skip whatever it already
+        // named, so a 429 or 504 is not reported twice in one sentence.
+        const namedStatus = lastTransportError === undefined ? res?.status : undefined;
+        const bailError = annotateTransportFailure(
+          describeBudgetExhaustion(budgetMs, queuedForMs, lastTransportError, res?.status),
+          method,
+          priorGatewayStatus,
+          priorTransportError,
+          namedStatus !== undefined && namedStatus === priorGatewayStatus,
+        );
         return {
           ok: false,
           status: 0,
-          error: withRateLimitNote(
-            annotateTransportFailure(
-              // `res` is set only once an earlier attempt of this call got a
-              // Response it retried past, so it doubles as "a request was sent".
-              describeBudgetExhaustion(budgetMs, queuedForMs, lastTransportError, res?.status),
-              method,
-              priorGatewayStatus,
-              priorTransportError,
-            ),
-          ),
+          error: namedStatus === 429 ? bailError : withRateLimitNote(bailError),
         };
       }
       const attemptTimeoutMs = Math.min(REQUEST_TIMEOUT_MS, remaining);

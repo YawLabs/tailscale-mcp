@@ -50,9 +50,10 @@ export function findTool(tools: ReadonlyArray<{ name: string }>, name: string): 
  * observes. Deleted before every test so a value exported in the developer's
  * shell cannot change results: TAILSCALE_MAX_CONCURRENT=1, for instance,
  * serializes the fan-outs and fails every `peak >= 2` assertion. A test that
- * needs one sets it in its own body.
+ * needs one sets it in its own body. Exported for api.test.ts, which runs its
+ * own hooks (a different fixed key/tailnet) but needs the same clean slate.
  */
-const AMBIENT_ENV = [
+export const AMBIENT_ENV = [
   "TAILSCALE_OAUTH_CLIENT_ID",
   "TAILSCALE_OAUTH_CLIENT_SECRET",
   "TAILSCALE_OAUTH_TAILNET",
@@ -90,8 +91,9 @@ export function installToolTestHarness(): void {
     // A Response, not a throw. A thrown fetch is the transport-error path,
     // which apiRequest RETRIES on GET/PUT/DELETE (RETRYABLE_METHODS in api.ts)
     // with exponential backoff -- four attempts and ~7s of sleeps at the
-    // default 1s base, per stray call. Only a 429 is retried on the status
-    // path, so a synthetic 599 fails on the first attempt instead.
+    // default 1s base, per stray call. The status path retries only
+    // RETRYABLE_STATUSES (429, 502, 503, 504); 599 is not among them, so a
+    // synthetic 599 fails on the first attempt instead.
     //
     // Neither shape can silently pass a broken validator: handlers are called
     // directly rather than through wrapToolHandler, and apiRequest turns both
