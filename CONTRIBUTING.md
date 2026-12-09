@@ -354,6 +354,18 @@ Open an issue on GitHub. Include:
 
 The `overrides` block in `package.json` raises the floor of five *transitive* dependencies to patched versions: `hono`, `@hono/node-server`, `fast-uri`, `ip-address` and `qs`. None is a direct dependency of this project; all arrive through `@modelcontextprotocol/sdk` and its dependency tree. Each override exists to clear a Dependabot alert or `npm audit` advisory without forking the SDK, and the `### Security` entries in [CHANGELOG.md](CHANGELOG.md) name the advisory behind each floor and when it moved. An override can go once the package that pulls it in requires the patched version on its own: check with `npm ls <name>` and `npm audit` after removing it, rather than from the ranges quoted here, which go stale.
 
+## Releasing
+
+Maintainers release with `./release.sh <version>` from an up-to-date `main`. It lints, tests, bumps, tags and pushes, then publishes npm, the GitHub release and (step 7) the Official MCP Registry entry. If a run fails partway, re-run it with the same version: every step is idempotent, and a resume whose tag is already on origin at HEAD pushes nothing, so `origin/main` having moved on since is fine (it only has to contain the release commit -- do not pull before resuming).
+
+**MCP Registry credential.** Set `MCP_REGISTRY_TOKEN` to a GitHub **classic personal access token** (`ghp_`) with the `read:org` scope, owned by a YawLabs org Owner. Pre-flight checks it before step 1 (and step 7 checks it again), so a missing or wrong-kind token stops the run before anything ships. Publishing `io.github.YawLabs/*` needs `mcp-publisher login github --token <classic PAT with the read:org scope>`; nothing else works (the registry tightened GitHub token validation on 2026-12-06, GHSA-gffq-g4jm-4rph):
+
+- `gh auth token` is a `gho_` OAuth token after a browser `gh auth login`, which the registry refuses with 401 "This type of token is not accepted" -- so there is no `gh` fallback.
+- The interactive `mcp-publisher login github` (device flow) cannot read organization roles; its session can publish only `io.github.<user>/*`, and the org namespace gets a 403.
+- A fine-grained `github_pat_` token is refused by pre-flight too: it cannot be relied on to read org roles.
+
+**mcp-publisher** is pinned (`MCP_PUBLISHER_VERSION` in `release.sh`, with the SHA-256 of each platform's tarball from upstream's `registry_<v>_checksums.txt`). It is cached at `~/.local/bin/mcp-publisher-v<version>-<os>_<arch>` with a `.sha256` sidecar recording the verified tarball hash and the binary's own hash; a cached binary without a matching sidecar is replaced by a fresh, verified download. On Windows the arch comes from `PROCESSOR_ARCHITEW6432` / `PROCESSOR_ARCHITECTURE` / `PROCESSOR_IDENTIFIER`, since x64 Git Bash on an ARM64 machine reports `x86_64`. `MCP_PUBLISHER=<path>` uses your own binary instead (no download or hash check; a version mismatch only warns).
+
 ## Standalone binaries (Scoop / Homebrew)
 
 `release.sh` publishes npm, the GitHub release and the MCP Registry entry only. The standalone binaries and the Scoop/Homebrew manifests are a separate, manual maintainer step, run after the release exists:

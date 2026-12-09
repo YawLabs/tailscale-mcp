@@ -685,7 +685,12 @@ describe("release.sh MCP Registry calls", () => {
   // before the publish log is removed.
   it("matches a proxy's refusal after the URL, and notes a 403 on publish", () => {
     assert.ok(releaseSh.includes('error sending request: [A-Z][a-z]+ "[^"]*": ('), "anchored proxy pattern");
-    assert.match(releaseSh, /MCP_REFUSED_NAMESPACE=true; fi\n\s*rm -f "\$MCP_PUBLISH_LOG"/);
+    // Both publish-outcome flags are read from the log BEFORE it is removed.
+    const removeAt = releaseSh.indexOf('rm -f "$MCP_PUBLISH_LOG"');
+    for (const flag of ["MCP_REFUSED_NAMESPACE=true; fi", "MCP_UNAUTHORIZED=true; fi"]) {
+      const at = releaseSh.indexOf(flag);
+      assert.ok(at !== -1 && removeAt !== -1 && at < removeAt, `${flag} must be set before the publish log is removed`);
+    }
     assert.ok(releaseSh.includes("A 403 on publish is the registry refusing the io.github.YawLabs namespace"));
   });
 
