@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TAILSCALE_OAUTH_SCOPES` sends a `scope` request on the OAuth token exchange: space- or comma-separated scopes, per Tailscale's OAuth-client docs. Unset sends no `scope` and keeps the client's full grant. What the minted token is granted has not been verified live (probe P15). Granted in the sandbox allow-list.
 
 ### Changed
+- The oam floor is now 0.24.0, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node).
 - `tailscale_update_key` reads the key first to learn its `keyType` and sends `keyType` on the PUT (the Go client's shape), and refuses federated-only fields (`issuer`, `subject`, `audience`, `customClaimRules`) on a non-federated key before sending anything.
 - `tailscale_set_dns_configuration` now sends the API's field names — `nameservers` (`{address, useWithExitNode?}`), `splitDNS` (domain → resolver objects), `searchPaths`, `preferences` (`{magicDNS, overrideLocalDNS}`) — instead of `dns` / `splitDns` / `magicDNS`, which the API does not define. This changes the tool's input shape.
 - MCP resources follow the tool load filter: a resource whose read tool was filtered out by `TAILSCALE_TOOLS` / `TAILSCALE_PROFILE` is no longer registered (readonly mode keeps all four).
