@@ -69,10 +69,11 @@ export const logStreamingTools = [
   {
     name: "tailscale_set_log_stream_config",
     description:
-      "Set the log streaming configuration for a specific log type. Configures where logs are sent (e.g. Axiom, CrowdStrike, Datadog, Splunk, Elasticsearch, S3).\n\n" +
+      "Set the log streaming configuration for a specific log type. Configures where logs are sent (e.g. Axiom, CrowdStrike, Datadog, Splunk, Elasticsearch, S3, Google Cloud Storage).\n\n" +
       "Per-destination required fields:\n" +
       "- splunk / elastic / panther / cribl / crowdstrike / datadog / axiom: url + token (user optional; leave it unset for crowdstrike)\n" +
-      "- s3: s3Bucket + s3Region + s3AuthenticationType, plus either (s3AccessKeyId + s3SecretAccessKey) for 'accesskey' auth or s3RoleArn for 'rolearn' auth. Create the AWS external ID first (the AWS-external-ID tool) when using 'rolearn'.",
+      "- s3: s3Bucket + s3Region + s3AuthenticationType, plus either (s3AccessKeyId + s3SecretAccessKey) for 'accesskey' auth or s3RoleArn for 'rolearn' auth. Create the AWS external ID first (the AWS-external-ID tool) when using 'rolearn'.\n" +
+      "- gcs: gcsBucket + gcsCredentials (encoded JSON for workload identity); gcsKeyPrefix and gcsScopes are optional.",
     annotations: {
       title: "Set log stream config",
       readOnlyHint: false,
@@ -87,12 +88,12 @@ export const logStreamingTools = [
         .enum(["configuration", "network"])
         .describe("The log type: 'configuration' for audit logs, 'network' for network flow logs"),
       destinationType: z
-        .enum(["splunk", "elastic", "panther", "cribl", "crowdstrike", "datadog", "axiom", "s3"])
+        .enum(["splunk", "elastic", "panther", "cribl", "crowdstrike", "datadog", "axiom", "s3", "gcs"])
         .describe("The log streaming destination type"),
       url: z
         .string()
         .optional()
-        .describe("Destination URL (required for non-s3 destinations; for s3, an optional S3-compatible endpoint)"),
+        .describe("Destination URL (required for URL-based destinations; for s3, an optional S3-compatible endpoint)"),
       token: z
         .string()
         .optional()
@@ -142,10 +143,25 @@ export const logStreamingTools = [
         .describe(
           "(s3 only) IAM role ARN that Tailscale will assume. Required when s3AuthenticationType is 'rolearn'.",
         ),
+      gcsBucket: z.string().optional().describe("(gcs only) GCS bucket name. Required when destinationType is 'gcs'."),
+      gcsCredentials: z
+        .string()
+        .optional()
+        .describe(
+          "(gcs only) Encoded JSON credentials used for workload identity in GCS. Required when destinationType is 'gcs'. SENSITIVE: see the token field's note about MCP client logging.",
+        ),
+      gcsKeyPrefix: z
+        .string()
+        .optional()
+        .describe("(gcs only) Optional prefix prepended to the auto-generated GCS object key."),
+      gcsScopes: z
+        .array(z.string())
+        .optional()
+        .describe("(gcs only) Optional GCS scopes needed to write to the bucket."),
     }),
     handler: async (input: {
       logType: "configuration" | "network";
-      destinationType: "splunk" | "elastic" | "panther" | "cribl" | "crowdstrike" | "datadog" | "axiom" | "s3";
+      destinationType: "splunk" | "elastic" | "panther" | "cribl" | "crowdstrike" | "datadog" | "axiom" | "s3" | "gcs";
       url?: string;
       token?: string;
       user?: string;
@@ -158,10 +174,40 @@ export const logStreamingTools = [
       s3AccessKeyId?: string;
       s3SecretAccessKey?: string;
       s3RoleArn?: string;
+      gcsBucket?: string;
+      gcsCredentials?: string;
+      gcsKeyPrefix?: string;
+      gcsScopes?: string[];
     }) => {
       // Cross-field validation: Tailscale's API returns terse 400s on missing
       // per-destination fields. Pre-checking gives the agent an actionable error.
-      if (input.destinationType === "s3") {
+      if (input.destinationType === "gcs") {
+        // gcs fields are all optional in the Terraform provider, so the only
+        // hard requirements are the ones actually needed to write: the bucket
+        // and the workload-identity credentials. gcsKeyPrefix and gcsScopes
+        // pass through when given.
+        const missing: string[] = [];
+        if (!input.gcsBucket) missing.push("gcsBucket");
+        if (!input.gcsCredentials) missing.push("gcsCredentials");
+        const s3Fields = [
+          "s3Bucket",
+          "s3Region",
+          "s3KeyPrefix",
+          "s3AuthenticationType",
+          "s3AccessKeyId",
+          "s3SecretAccessKey",
+          "s3RoleArn",
+        ] as const;
+        const wrongS3 = s3Fields.filter((f) => input[f] !== undefined);
+        if (wrongS3.length > 0) {
+          throw new Error(
+            `${wrongS3.join(", ")} can only be used with destinationType 's3', not '${input.destinationType}'.`,
+          );
+        }
+        if (missing.length > 0) {
+          throw new Error(`destinationType 'gcs' requires: ${missing.join(", ")}.`);
+        }
+      } else if (input.destinationType === "s3") {
         const missing: string[] = [];
         if (!input.s3Bucket) missing.push("s3Bucket");
         if (!input.s3Region) missing.push("s3Region");
@@ -203,10 +249,18 @@ export const logStreamingTools = [
           "s3SecretAccessKey",
           "s3RoleArn",
         ] as const;
-        const wrongFields = s3Only.filter((f) => input[f] !== undefined);
+        // gcs-only fields flowing into any other destination are rejected the
+        // same way s3-only ones are.
+        const gcsOnly = ["gcsBucket", "gcsCredentials", "gcsKeyPrefix", "gcsScopes"] as const;
+        const wrongFields = [...s3Only, ...gcsOnly].filter((f) => input[f] !== undefined);
         if (wrongFields.length > 0) {
+          const target = wrongFields.every((f) => (s3Only as readonly string[]).includes(f))
+            ? "s3"
+            : wrongFields.every((f) => (gcsOnly as readonly string[]).includes(f))
+              ? "gcs"
+              : "s3 or gcs";
           throw new Error(
-            `${wrongFields.join(", ")} can only be used with destinationType 's3', not '${input.destinationType}'.`,
+            `${wrongFields.join(", ")} can only be used with destinationType '${target}', not '${input.destinationType}'.`,
           );
         }
         // splunk / elastic / panther / cribl / crowdstrike / datadog / axiom all need

@@ -2345,9 +2345,9 @@ describe("Tool handlers", () => {
       const handler = findTool(dnsTools, "tailscale_set_dns_configuration").handler as (
         input: Record<string, unknown>,
       ) => Promise<{ ok: boolean }>;
-      const result = await handler({ magicDNS: true });
+      const result = await handler({ preferences: { magicDNS: true } });
       assert.ok(result.ok);
-      assert.deepEqual(JSON.parse(capturedBody!), { magicDNS: true });
+      assert.deepEqual(JSON.parse(capturedBody!), { preferences: { magicDNS: true } });
     });
   });
 
@@ -3431,50 +3431,19 @@ describe("Tool handlers", () => {
   });
 
   describe("tailscale_update_service (port range)", () => {
-    it("rejects ports outside 1-65535 and non-integer values", async () => {
-      // Without the int+range constraint the schema accepted any number, so the
-      // agent would round-trip through Tailscale's API and get a terse 400. The
-      // tightened schema surfaces the same failure synchronously with a useful
-      // message.
+    it("accepts tcp:1-65535 strings and rejects anything else", async () => {
+      // Ports are protocol:port strings (tcp only) per the Go client and the
+      // Terraform provider; the schema enforces the format before any request.
       const { serviceTools } = await import("./tools/services.js");
       const tool = findTool(serviceTools, "tailscale_update_service");
       const schema = tool.inputSchema as { safeParse: (v: unknown) => { success: boolean } };
       const base = { serviceName: "svc:web" };
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "tcp", port: 0 }] }).success,
-        false,
-        "port=0 must be rejected",
-      );
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "tcp", port: -1 }] }).success,
-        false,
-        "negative port must be rejected",
-      );
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "tcp", port: 65536 }] }).success,
-        false,
-        "port=65536 must be rejected",
-      );
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "tcp", port: 8080.5 }] }).success,
-        false,
-        "fractional port must be rejected",
-      );
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "tcp", port: 443 }] }).success,
-        true,
-        "443 must be accepted",
-      );
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "udp", port: 65535 }] }).success,
-        true,
-        "65535 (max) must be accepted",
-      );
-      assert.equal(
-        schema.safeParse({ ...base, ports: [{ protocol: "tcp", port: 1 }] }).success,
-        true,
-        "1 (min) must be accepted",
-      );
+      for (const bad of ["tcp:0", "tcp:65536", "tcp:-1", "tcp:8080.5", "udp:53", "443", "tcp:", "tcp:abc"]) {
+        assert.equal(schema.safeParse({ ...base, ports: [bad] }).success, false, `${bad} must be rejected`);
+      }
+      for (const good of ["tcp:1", "tcp:443", "tcp:65535"]) {
+        assert.equal(schema.safeParse({ ...base, ports: [good] }).success, true, `${good} must be accepted`);
+      }
     });
   });
 
@@ -3753,6 +3722,102 @@ describe("Tool handlers", () => {
     });
   });
 
+  describe("tailscale_set_log_stream_config (gcs)", () => {
+    it("should pass through GCS-specific fields when destinationType is gcs", async () => {
+      const { logStreamingTools } = await import("./tools/log-streaming.js");
+      let capturedBody: string | undefined;
+      let capturedMethod = "";
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedMethod = init?.method ?? "GET";
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(logStreamingTools, "tailscale_set_log_stream_config").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await handler({
+        logType: "configuration",
+        destinationType: "gcs",
+        gcsBucket: "my-bucket",
+        gcsCredentials: '{"type":"service_account"}',
+        gcsKeyPrefix: "tailscale/",
+        gcsScopes: ["https://www.googleapis.com/auth/devstorage.read_write"],
+      });
+      assert.equal(capturedMethod, "PUT");
+      const parsed = JSON.parse(capturedBody!);
+      assert.equal(parsed.destinationType, "gcs");
+      assert.equal(parsed.gcsBucket, "my-bucket");
+      assert.equal(parsed.gcsCredentials, '{"type":"service_account"}');
+      assert.equal(parsed.gcsKeyPrefix, "tailscale/");
+      assert.deepEqual(parsed.gcsScopes, ["https://www.googleapis.com/auth/devstorage.read_write"]);
+    });
+
+    it("rejects gcs destination missing gcsBucket/gcsCredentials", async () => {
+      const { logStreamingTools } = await import("./tools/log-streaming.js");
+      const handler = findTool(logStreamingTools, "tailscale_set_log_stream_config").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(() => handler({ logType: "configuration", destinationType: "gcs" }), {
+        message: /gcsBucket.*gcsCredentials/,
+      });
+    });
+
+    it("rejects gcs-only fields on a non-gcs destination", async () => {
+      const { logStreamingTools } = await import("./tools/log-streaming.js");
+      const handler = findTool(logStreamingTools, "tailscale_set_log_stream_config").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(
+        () =>
+          handler({
+            logType: "configuration",
+            destinationType: "splunk",
+            url: "https://splunk.example.com",
+            token: "tok",
+            gcsBucket: "b",
+          }),
+        { message: /gcsBucket.*can only be used with destinationType 'gcs'.*'splunk'/ },
+      );
+    });
+
+    it("rejects s3-only fields on a gcs destination", async () => {
+      const { logStreamingTools } = await import("./tools/log-streaming.js");
+      const handler = findTool(logStreamingTools, "tailscale_set_log_stream_config").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(
+        () =>
+          handler({
+            logType: "configuration",
+            destinationType: "gcs",
+            gcsBucket: "b",
+            gcsCredentials: "{}",
+            s3Bucket: "leftover",
+          }),
+        { message: /s3Bucket.*can only be used with destinationType 's3'.*'gcs'/ },
+      );
+    });
+
+    it("names both s3 and gcs when a body mixes the two families on a third destination", async () => {
+      const { logStreamingTools } = await import("./tools/log-streaming.js");
+      const handler = findTool(logStreamingTools, "tailscale_set_log_stream_config").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(
+        () =>
+          handler({
+            logType: "configuration",
+            destinationType: "splunk",
+            url: "https://splunk.example.com",
+            token: "tok",
+            s3Bucket: "aws-bucket",
+            gcsBucket: "gcs-bucket",
+          }),
+        { message: /s3Bucket, gcsBucket.*can only be used with destinationType 's3 or gcs'.*'splunk'/ },
+      );
+    });
+  });
+
   // --- services.ts ---
 
   describe("tailscale_list_services", () => {
@@ -3769,7 +3834,7 @@ describe("Tool handlers", () => {
       const result = (await handler()) as { ok: boolean };
       assert.ok(result.ok);
       assert.equal(capturedMethod, "GET");
-      assert.ok(capturedUrl.includes("/tailnet/test.ts.net/services"));
+      assert.ok(capturedUrl.includes("/tailnet/test.ts.net/vip-services"));
     });
   });
 
@@ -3786,10 +3851,61 @@ describe("Tool handlers", () => {
       }) => Promise<unknown>;
       const result = (await handler({ serviceName: "svc:web" })) as { ok: boolean };
       assert.ok(
-        capturedUrl.endsWith("/services/svc%3Aweb"),
+        capturedUrl.endsWith("/vip-services/svc%3Aweb"),
         `expected the encoded serviceName to be the last path segment, got: ${capturedUrl}`,
       );
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+  });
+
+  describe("tailscale_create_service", () => {
+    it("should PUT name, ports, comment and tags to the encoded vip-services path", async () => {
+      const { serviceTools } = await import("./tools/services.js");
+      let capturedUrl = "";
+      let capturedMethod = "";
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = typeof input === "string" ? input : input.toString();
+        capturedMethod = init?.method ?? "GET";
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(serviceTools, "tailscale_create_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean }>;
+      const result = await handler({
+        serviceName: "svc:web",
+        ports: ["tcp:443", "tcp:80"],
+        comment: "web frontend",
+        tags: ["tag:prod"],
+      });
+      assert.equal(capturedMethod, "PUT");
+      assert.ok(capturedUrl.endsWith("/tailnet/test.ts.net/vip-services/svc%3Aweb"), capturedUrl);
+      const parsed = JSON.parse(capturedBody!);
+      assert.equal(parsed.name, "svc:web");
+      assert.deepEqual(parsed.ports, ["tcp:443", "tcp:80"]);
+      assert.equal(parsed.comment, "web frontend");
+      assert.deepEqual(parsed.tags, ["tag:prod"]);
+      assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("omits comment and tags when not provided, and rejects a bad tag", async () => {
+      const { serviceTools } = await import("./tools/services.js");
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(serviceTools, "tailscale_create_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean }>;
+      await handler({ serviceName: "svc:db", ports: ["tcp:5432"] });
+      const parsed = JSON.parse(capturedBody!);
+      assert.ok(!("comment" in parsed), "comment omitted when not supplied");
+      assert.ok(!("tags" in parsed), "tags omitted when not supplied");
+      await assert.rejects(() => handler({ serviceName: "svc:db", ports: ["tcp:5432"], tags: ["prod"] }), {
+        message: /must start with 'tag:' prefix/,
+      });
     });
   });
 
@@ -3810,16 +3926,16 @@ describe("Tool handlers", () => {
       ) => Promise<unknown>;
       const result = (await handler({
         serviceName: "svc:web",
-        ports: [{ protocol: "tcp", port: 443 }],
+        ports: ["tcp:443"],
         tags: ["tag:prod"],
-        autoApproveHosts: true,
+        comment: "web frontend",
       })) as { ok: boolean };
       assert.equal(capturedMethod, "PUT");
-      assert.ok(capturedUrl.includes("/services/svc%3Aweb"));
+      assert.ok(capturedUrl.includes("/vip-services/svc%3Aweb"));
       const parsed = JSON.parse(capturedBody!);
-      assert.deepEqual(parsed.ports, [{ protocol: "tcp", port: 443 }]);
+      assert.deepEqual(parsed.ports, ["tcp:443"]);
       assert.deepEqual(parsed.tags, ["tag:prod"]);
-      assert.equal(parsed.autoApproveHosts, true);
+      assert.equal(parsed.comment, "web frontend");
       assert.ok(!("serviceName" in parsed), "serviceName belongs in the URL, not the body");
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
     });
@@ -3858,7 +3974,7 @@ describe("Tool handlers", () => {
       }) => Promise<unknown>;
       const result = (await handler({ serviceName: "svc:web" })) as { ok: boolean };
       assert.equal(capturedMethod, "DELETE");
-      assert.ok(capturedUrl.includes("/services/svc%3Aweb"));
+      assert.ok(capturedUrl.includes("/vip-services/svc%3Aweb"));
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
     });
   });
@@ -4749,17 +4865,31 @@ describe("Tool handlers", () => {
   });
 
   describe("tailscale_update_key (happy path)", () => {
-    it("should PUT a sanitized description, scopes, and tags to encoded keyId", async () => {
+    // PUT keys/{id} now reads the key first to learn its keyType, then sends
+    // keyType with the update. These mocks answer GET with a keyType and PUT
+    // with an empty success.
+    const keyTypeFetch =
+      (keyType: string, capture?: (url: string, method: string, body: string | undefined) => void) =>
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        capture?.(url, method, init?.body as string | undefined);
+        if (method === "GET") return mockFetchResponse(200, { keyType });
+        return mockFetchResponse(200, {});
+      };
+
+    it("should GET keyType then PUT description, scopes, and tags with keyType to encoded keyId", async () => {
       const { keyTools } = await import("./tools/keys.js");
       let capturedUrl = "";
       let capturedMethod = "";
       let capturedBody: string | undefined;
-      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        capturedUrl = typeof input === "string" ? input : input.toString();
-        capturedMethod = init?.method ?? "GET";
-        capturedBody = init?.body as string;
-        return mockFetchResponse(200, {});
-      };
+      globalThis.fetch = keyTypeFetch("client", (url, method, body) => {
+        if (method === "PUT") {
+          capturedUrl = url;
+          capturedMethod = method;
+          capturedBody = body;
+        }
+      });
       const handler = findTool(keyTools, "tailscale_update_key").handler as (
         input: Record<string, unknown>,
       ) => Promise<unknown>;
@@ -4773,6 +4903,7 @@ describe("Tool handlers", () => {
       assert.equal(capturedMethod, "PUT");
       assert.ok(capturedUrl.includes("/keys/k%3A1"));
       const parsed = JSON.parse(capturedBody!);
+      assert.equal(parsed.keyType, "client");
       assert.equal(parsed.description, "ci-cd token");
       assert.deepEqual(parsed.scopes, ["devices:core:read"]);
       assert.deepEqual(parsed.tags, ["tag:ci"]);
@@ -4785,10 +4916,9 @@ describe("Tool handlers", () => {
       // `!== undefined` arm in the handler, so pin that all four make it through.
       const { keyTools } = await import("./tools/keys.js");
       let capturedBody: string | undefined;
-      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
-        capturedBody = init?.body as string;
-        return mockFetchResponse(200, {});
-      };
+      globalThis.fetch = keyTypeFetch("federated", (_url, method, body) => {
+        if (method === "PUT") capturedBody = body;
+      });
       const handler = findTool(keyTools, "tailscale_update_key").handler as (
         input: Record<string, unknown>,
       ) => Promise<{ ok: boolean }>;
@@ -4805,6 +4935,127 @@ describe("Tool handlers", () => {
       assert.equal(parsed.audience, "tailscale");
       assert.deepEqual(parsed.customClaimRules, { environment: "prod" });
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("carries the key's current fields forward so a description-only update keeps scopes and tags", async () => {
+      // PUT replaces the whole config (Go-client shape), so an omitted field
+      // would be cleared if the handler sent only the caller's fields.
+      const { keyTools } = await import("./tools/keys.js");
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET") {
+          return mockFetchResponse(200, {
+            keyType: "client",
+            description: "old",
+            scopes: ["dns:read"],
+            tags: ["tag:ci"],
+          });
+        }
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(keyTools, "tailscale_update_key").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean }>;
+      const res = await handler({ keyId: "k:1", description: "new" });
+      assert.ok(res.ok, `expected ok, got: ${JSON.stringify(res)}`);
+      const parsed = JSON.parse(capturedBody!);
+      assert.equal(parsed.keyType, "client");
+      assert.equal(parsed.description, "new");
+      assert.deepEqual(parsed.scopes, ["dns:read"], "scopes must survive a description-only update");
+      assert.deepEqual(parsed.tags, ["tag:ci"], "tags must survive a description-only update");
+    });
+
+    it("refuses federated-only fields when the key is not federated, before any PUT", async () => {
+      const { keyTools } = await import("./tools/keys.js");
+      let putSeen = false;
+      globalThis.fetch = keyTypeFetch("client", (_url, method) => {
+        if (method === "PUT") putSeen = true;
+      });
+      const handler = findTool(keyTools, "tailscale_update_key").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      await assert.rejects(() => handler({ keyId: "k:1", issuer: "https://issuer.example.com", subject: "sub" }), {
+        message: /issuer, subject.*federated key.*'client' key/,
+      });
+      assert.equal(putSeen, false, "no PUT may be sent when the fields do not fit the key type");
+    });
+
+    it("returns ok:false without a PUT when the key GET fails", async () => {
+      const { keyTools } = await import("./tools/keys.js");
+      let putSeen = false;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "PUT") putSeen = true;
+        return mockFetchResponse(404, "key not found");
+      };
+      const handler = findTool(keyTools, "tailscale_update_key").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean; error?: string }>;
+      const res = await handler({ keyId: "k:missing", description: "x" });
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /Could not read key k:missing.*No update was sent/);
+      assert.equal(putSeen, false);
+    });
+
+    it("returns ok:false without a PUT when the key GET carries no keyType", async () => {
+      const { keyTools } = await import("./tools/keys.js");
+      let putSeen = false;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "PUT") putSeen = true;
+        return method === "GET" ? mockFetchResponse(200, {}) : mockFetchResponse(200, {});
+      };
+      const handler = findTool(keyTools, "tailscale_update_key").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean; error?: string }>;
+      const res = await handler({ keyId: "k:1", description: "x" });
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /returned no keyType; refusing to PUT.*No update was sent/);
+      assert.equal(putSeen, false, "no PUT may be sent without a keyType");
+    });
+
+    it("lets the caller's field win over the value carried forward from the GET", async () => {
+      const { keyTools } = await import("./tools/keys.js");
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET") {
+          return mockFetchResponse(200, { keyType: "client", scopes: ["dns:read"], tags: ["tag:old"] });
+        }
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(keyTools, "tailscale_update_key").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean }>;
+      await handler({ keyId: "k:1", scopes: ["devices:core:read"] });
+      const parsed = JSON.parse(capturedBody!);
+      assert.deepEqual(parsed.scopes, ["devices:core:read"], "the caller's scopes override the GET's");
+      assert.deepEqual(parsed.tags, ["tag:old"], "fields the caller did not pass are carried forward");
+    });
+
+    it("sends only description for an auth key, never carrying scopes or tags forward", async () => {
+      // The API takes only description for an auth key; carrying tags (which a
+      // create_key auth key does hold) or scopes forward would send fields it
+      // rejects with a 400 the description-only update never had before.
+      const { keyTools } = await import("./tools/keys.js");
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET") {
+          return mockFetchResponse(200, { keyType: "auth", description: "old", tags: ["tag:ci"], scopes: ["x"] });
+        }
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(keyTools, "tailscale_update_key").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean }>;
+      const res = await handler({ keyId: "k:auth1", description: "new" });
+      assert.ok(res.ok, `expected ok, got: ${JSON.stringify(res)}`);
+      const parsed = JSON.parse(capturedBody!);
+      assert.deepEqual(parsed, { keyType: "auth", description: "new" });
     });
   });
 
@@ -5253,16 +5504,47 @@ describe("Tool handlers", () => {
         input: Record<string, unknown>,
       ) => Promise<unknown>;
       const result = (await handler({
-        dns: ["8.8.8.8"],
-        magicDNS: true,
+        nameservers: [{ address: "8.8.8.8" }],
+        preferences: { magicDNS: true },
       })) as { ok: boolean };
       assert.equal(capturedMethod, "POST");
       assert.ok(capturedUrl.includes("/tailnet/test.ts.net/dns/configuration"));
       const parsed = JSON.parse(capturedBody!);
-      assert.deepEqual(parsed, { dns: ["8.8.8.8"], magicDNS: true });
+      assert.deepEqual(parsed, { nameservers: [{ address: "8.8.8.8" }], preferences: { magicDNS: true } });
       assert.ok(!("searchPaths" in parsed));
-      assert.ok(!("splitDns" in parsed));
+      assert.ok(!("splitDNS" in parsed));
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("forwards splitDNS resolver objects and useWithExitNode verbatim", async () => {
+      const { dnsTools } = await import("./tools/dns.js");
+      let capturedBody: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedBody = init?.body as string;
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(dnsTools, "tailscale_set_dns_configuration").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<{ ok: boolean }>;
+      const input = {
+        nameservers: [{ address: "8.8.8.8", useWithExitNode: true }],
+        splitDNS: { "corp.example.com": [{ address: "10.0.0.1", useWithExitNode: false }] },
+        searchPaths: ["corp.example.com"],
+        preferences: { magicDNS: true, overrideLocalDNS: false },
+      };
+      const res = await handler(input);
+      assert.ok(res.ok, `expected ok, got: ${JSON.stringify(res)}`);
+      assert.deepEqual(JSON.parse(capturedBody!), input, "the whole new-shape body must pass through unchanged");
+    });
+
+    it("rejects a nameserver resolver object without an address at the schema", async () => {
+      const { dnsTools } = await import("./tools/dns.js");
+      const schema = findTool(dnsTools, "tailscale_set_dns_configuration").inputSchema as {
+        safeParse: (v: unknown) => { success: boolean };
+      };
+      assert.equal(schema.safeParse({ nameservers: [{ address: "" }] }).success, false);
+      assert.equal(schema.safeParse({ splitDNS: { "x.example": [{ address: "" }] } }).success, false);
+      assert.equal(schema.safeParse({ nameservers: [{ address: "1.1.1.1" }] }).success, true);
     });
   });
 

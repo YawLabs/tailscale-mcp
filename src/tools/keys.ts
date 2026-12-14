@@ -58,7 +58,7 @@ export const keyTools = [
   {
     name: "tailscale_create_key",
     description:
-      "Create a new key in your tailnet. Supports auth keys (for adding devices), OAuth clients (for programmatic API access), and federated identities (for OIDC-based CI/CD access). Returns the key value -- save it immediately, as it cannot be retrieved again.\n\nSECURITY: the response body contains a long-lived credential verbatim. MCP clients commonly persist tool responses to logs and conversation transcripts; treat this response as sensitive (do not commit it, avoid re-sharing it in unrelated chat history).\n\nExamples:\n- Auth key: {keyType:'auth', reusable:true, tags:['tag:ci']}\n- OAuth client: {keyType:'client', scopes:['devices:core:read','dns:read']}\n- Federated (GitHub Actions): {keyType:'federated', scopes:['devices:core:read'], issuer:'https://token.actions.githubusercontent.com', subject:'repo:my-org/my-repo:*'}",
+      "Create a new key in your tailnet. Supports auth keys (for adding devices), OAuth clients (for programmatic API access), and federated identities (for OIDC-based CI/CD access). Returns the key value -- save it immediately, as it cannot be retrieved again.\n\nSECURITY: the response body contains a long-lived credential verbatim. MCP clients commonly persist tool responses to logs and conversation transcripts; treat this response as sensitive (do not commit it, avoid re-sharing it in unrelated chat history).\n\nPRIVILEGE: a client or federated key created with scope 'all' (or broad scopes such as 'policy_file', 'auth_keys', 'users') is tailnet-admin-equivalent and outlives this session. Request only the scopes the caller needs, and prefer short expiry where the API allows it.\n\nExamples:\n- Auth key: {keyType:'auth', reusable:true, tags:['tag:ci']}\n- OAuth client: {keyType:'client', scopes:['devices:core:read','dns:read']}\n- Federated (GitHub Actions): {keyType:'federated', scopes:['devices:core:read'], issuer:'https://token.actions.githubusercontent.com', subject:'repo:my-org/my-repo:*'}",
     annotations: {
       title: "Create key",
       readOnlyHint: false,
@@ -238,7 +238,7 @@ export const keyTools = [
   {
     name: "tailscale_update_key",
     description:
-      "Update an existing key. Supported fields depend on the key type: all key types accept 'description'; OAuth clients and federated identities additionally accept 'scopes' and 'tags'; federated identities additionally accept 'issuer', 'subject', 'audience', and 'customClaimRules'. For auth keys, pass only 'description' -- the Tailscale API will reject other fields.",
+      "Update an existing key. Supported fields depend on the key type: all key types accept 'description'; OAuth clients and federated identities additionally accept 'scopes' and 'tags'; federated identities additionally accept 'issuer', 'subject', 'audience', and 'customClaimRules'. For auth keys, pass only 'description' -- the Tailscale API will reject other fields. Reads the key first to learn its keyType (the PUT body carries it), carries the key's current fields forward so an omitted field is preserved, and refuses federated-only fields on any other key type before sending.",
     annotations: {
       title: "Update key",
       readOnlyHint: false,
@@ -289,13 +289,55 @@ export const keyTools = [
       if (Object.keys(body).length === 0) {
         throw new Error("No fields to update. Provide at least one field (description, scopes, tags, etc.).");
       }
-      // The body shape is NOT verified upstream: the OpenAPI spec defines this
-      // PUT as keyType plus the key's configuration, for OAuth clients and
-      // federated identities only, while this sends a sparse body with no
-      // keyType. The tests pin what the handler sends, not what the API wants.
-      // Tracked as finding C5, gated on the live probe P8-C5-key-put
-      // (scripts/lib/probe-plans/p8-c5-key-put.mjs).
-      return apiPut(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`, body);
+      // PUT keys/{id} needs `keyType` plus the key's configuration (the Go
+      // client's SetOAuthClient / SetFederatedIdentity always send it); the
+      // key type is not a schema input because it cannot change, so read
+      // it from the key itself first. The GET also tells us whether the
+      // caller's federated-only fields are valid for this key.
+      const current = await apiGet(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`);
+      if (!current.ok) {
+        return {
+          ok: false,
+          status: current.status,
+          error:
+            `Could not read key ${input.keyId} to learn its keyType before updating: ${current.error || `HTTP ${current.status}`}. ` +
+            "No update was sent.",
+        };
+      }
+      const currentKey = current.data as Record<string, unknown> | undefined;
+      const keyType = currentKey?.keyType;
+      if (typeof keyType !== "string" || keyType === "") {
+        return {
+          ok: false,
+          status: current.status,
+          error: `GET key ${input.keyId} succeeded but returned no keyType; refusing to PUT without it. No update was sent.`,
+        };
+      }
+      if (keyType !== "federated") {
+        const fedOnly = ["issuer", "subject", "audience", "customClaimRules"] as const;
+        const wrong = fedOnly.filter((f) => input[f] !== undefined);
+        if (wrong.length > 0) {
+          throw new Error(`${wrong.join(", ")} can only be used with a federated key, not a '${keyType}' key.`);
+        }
+      }
+      // PUT is the Go client's SetOAuthClient / SetFederatedIdentity shape:
+      // keyType plus the key's WHOLE configuration. A sparse body would clear
+      // the fields it omits if the API replaces rather than merges, so carry
+      // the current values forward and let the caller's fields override them.
+      //
+      // An auth key is the exception: the API takes only `description` for it
+      // (its capabilities are not editable this way), so carrying scopes/tags
+      // forward from the GET would send fields it rejects.
+      const editable =
+        keyType === "auth"
+          ? (["description"] as const)
+          : (["description", "scopes", "tags", "issuer", "subject", "audience", "customClaimRules"] as const);
+      const putBody: Record<string, unknown> = { keyType };
+      for (const field of editable) {
+        const value = body[field] !== undefined ? body[field] : currentKey?.[field];
+        if (value !== undefined) putBody[field] = value;
+      }
+      return apiPut(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`, putBody);
     },
   },
   // --- OAuth Apps (device provisioning) ---
@@ -313,7 +355,7 @@ export const keyTools = [
   {
     name: "tailscale_create_oauth_app",
     description:
-      "Create an OAuth App for device provisioning (Tailscale alpha). Lets a third-party application enroll a device into your tailnet via the authorization-code flow, after a user consents. Returns the app's client secret -- save it immediately, it cannot be retrieved again.\n\nSECURITY: the response body contains a long-lived credential verbatim. MCP clients commonly persist tool responses to logs and conversation transcripts; treat this response as sensitive.\n\nUse scope 'auth_keys:create:once' (one auth key per authorization, no refresh token) -- the scope Tailscale's device-provisioning guide documents. The API reference's example shows 'auth_keys:create'; this tool does not restrict the value. Distinct from the create-key tool with keyType='client', which mints a machine-to-machine OAuth client instead.\n\nVERIFY: the redirect-URI wire field name this tool sends is not verified upstream, so the API may accept the call but store no redirect URIs. After creating, read the app back with the get-OAuth-app tool and confirm its redirect URIs were stored.",
+      "Create an OAuth App for device provisioning (Tailscale alpha). Lets a third-party application enroll a device into your tailnet via the authorization-code flow, after a user consents. Returns the app's client secret -- save it immediately, it cannot be retrieved again.\n\nSECURITY: the response body contains a long-lived credential verbatim. MCP clients commonly persist tool responses to logs and conversation transcripts; treat this response as sensitive.\n\nUse scope 'auth_keys:create:once' (one auth key per authorization, no refresh token) -- the scope Tailscale's device-provisioning guide documents. The API reference's example shows 'auth_keys:create'; this tool does not restrict the value. Distinct from the create-key tool with keyType='client', which mints a machine-to-machine OAuth client instead.\n\nThe request body sends `redirectUris` (the name Tailscale's device-provisioning docs use); the response reports it as `redirectURIs`.",
     annotations: {
       title: "Create OAuth app",
       readOnlyHint: false,
@@ -350,12 +392,8 @@ export const keyTools = [
         scopes: input.scopes,
       };
       if (input.allowedNodeAttributes !== undefined) body.allowedNodeAttributes = input.allowedNodeAttributes;
-      // The `redirectUris` wire key is NOT verified upstream: the OpenAPI spec
-      // names it `redirectURIs` while Tailscale's KB documents `redirectUris`.
-      // The failure that matters is a 200 that stores an EMPTY redirect list,
-      // which is why the description tells the caller to read the app back.
-      // Tracked as finding C9, gated on the live probe P10-C9-oauth-app-casing
-      // (scripts/lib/probe-plans/p10-c9-oauth-app-casing.mjs).
+      // `redirectUris` in the request, `redirectURIs` in the response -- per
+      // Tailscale's device-provisioning docs (checked 2026-12).
       return apiPost(`/tailnet/${getTailnet()}/oauth-apps`, body);
     },
   },

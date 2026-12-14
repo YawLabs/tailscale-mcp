@@ -18,6 +18,9 @@ import { existsSync, readFileSync } from "node:fs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+// Small headroom added to the per-call timeout when bounding a queue wait, so
+// a waiter handed a slot at the boundary still gets a reasonable spawn window.
+const QUEUE_GRACE_MS = 1_000;
 
 /**
  * Where a default install puts the CLI when PATH does not have it.
@@ -272,22 +275,46 @@ export interface RunOptions {
  */
 const MAX_CLI_CONCURRENCY = 4;
 let cliInFlight = 0;
-const cliQueue: Array<() => void> = [];
+// Each queue entry carries its own resolver and a "settled" flag, so a waiter
+// that times out can be removed from the queue and a hand-off can never be
+// delivered to a waiter that already gave up. Mirrors api.ts's withConcurrencyLimit.
+const cliQueue: Array<{ grant: () => void }> = [];
 
-/** Wait for a spawn slot. FIFO, so a burst cannot starve an early caller. */
-async function acquireCliSlot(): Promise<void> {
+/**
+ * Wait for a spawn slot, bounded by `maxWaitMs` (the call's timeout budget plus
+ * headroom for the spawn itself). FIFO, so a burst cannot starve an early
+ * caller. Returns false on timeout; the waiter has left the queue and holds no
+ * slot, so the caller never has to release one.
+ */
+async function acquireCliSlot(maxWaitMs: number): Promise<boolean> {
   if (cliInFlight < MAX_CLI_CONCURRENCY) {
     cliInFlight++;
-    return;
+    return true;
   }
-  await new Promise<void>((resolve) => cliQueue.push(resolve));
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(
+      () => {
+        const i = cliQueue.indexOf(entry);
+        if (i !== -1) cliQueue.splice(i, 1);
+        resolve(false);
+      },
+      Math.max(0, maxWaitMs),
+    );
+    const entry = {
+      grant: (): void => {
+        clearTimeout(timer);
+        resolve(true);
+      },
+    };
+    cliQueue.push(entry);
+  });
 }
 
 /** Release the slot, handing it to the longest-waiting caller if there is one. */
 function releaseCliSlot(): void {
   const next = cliQueue.shift();
   if (next)
-    next(); // slot passes straight to the waiter; cliInFlight is unchanged
+    next.grant(); // slot passes straight to the waiter; cliInFlight is unchanged
   else cliInFlight--;
 }
 
@@ -315,7 +342,19 @@ export async function runTailscaleCli<T = unknown>(args: string[], options: RunO
   // early `return resolve(...)` inside has to release the slot first, so release
   // happens in one place -- the callback -- rather than per branch. The one
   // other place is the catch below, for the call that never reaches a callback.
-  await acquireCliSlot();
+  // Bound the queue wait by the same budget the spawn gets: a waiter that
+  // cannot start within timeoutMs would otherwise hang forever behind a hung
+  // child, and a later caller with a fresh timeout would never get in either.
+  // Add a little headroom so a call that starts just after the timer still
+  // gets its full spawn window.
+  const gotSlot = await acquireCliSlot(timeoutMs + QUEUE_GRACE_MS);
+  if (!gotSlot) {
+    return {
+      ok: false,
+      kind: "timeout",
+      error: `'${binary} ${args.join(" ")}' waited ${timeoutMs + QUEUE_GRACE_MS}ms for a local-CLI concurrency slot (${MAX_CLI_CONCURRENCY} spawns in flight) and timed out.`,
+    };
+  }
 
   return new Promise((resolve) => {
     // windowsHide: a server launched from a GUI client (no console of its own)

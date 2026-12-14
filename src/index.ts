@@ -397,36 +397,53 @@ if (!cliSubcommandHandled) {
   //   shape for the resource's mimeType -- `{error}` or the `//` comment -- via catchResourceErrors
   //   in server-wiring.ts, rather than surfacing as a JSON-RPC error.
 
-  server.registerResource(
-    "tailnet-status",
-    "tailscale://tailnet/status",
-    { description: "Current tailnet status including device count and settings", mimeType: "application/json" },
-    tailnetStatusResource,
-  );
+  // Resources follow the same load filter as tools: a resource whose group's
+  // read tool was filtered out (TAILSCALE_TOOLS / TAILSCALE_PROFILE) is not
+  // registered, so an operator who narrowed the server to `devices` does not
+  // still expose ACL, DNS and status via resources/read. The check is the
+  // registered-name set, not a re-derivation of the filter logic. TAILSCALE_READONLY
+  // keeps every resource: all four are read-only.
+  const registeredResourceAnchors = new Set(allTools.map((t) => t.name));
+  const resourceRegistered = (anchorTool: string): boolean => registeredResourceAnchors.has(anchorTool);
 
-  server.registerResource(
-    "tailnet-devices",
-    "tailscale://tailnet/devices",
-    { description: "List of all devices in the tailnet with their status", mimeType: "application/json" },
-    tailnetDevicesResource,
-  );
+  if (resourceRegistered("tailscale_status")) {
+    server.registerResource(
+      "tailnet-status",
+      "tailscale://tailnet/status",
+      { description: "Current tailnet status including device count and settings", mimeType: "application/json" },
+      tailnetStatusResource,
+    );
+  }
 
-  server.registerResource(
-    "tailnet-acl",
-    "tailscale://tailnet/acl",
-    { description: "Current ACL policy (HuJSON with comments preserved)", mimeType: "application/hujson" },
-    tailnetAclResource,
-  );
+  if (resourceRegistered("tailscale_list_devices")) {
+    server.registerResource(
+      "tailnet-devices",
+      "tailscale://tailnet/devices",
+      { description: "List of all devices in the tailnet with their status", mimeType: "application/json" },
+      tailnetDevicesResource,
+    );
+  }
 
-  server.registerResource(
-    "tailnet-dns",
-    "tailscale://tailnet/dns",
-    {
-      description: "DNS configuration including nameservers, search paths, split DNS, and MagicDNS status",
-      mimeType: "application/json",
-    },
-    tailnetDnsResource,
-  );
+  if (resourceRegistered("tailscale_get_acl")) {
+    server.registerResource(
+      "tailnet-acl",
+      "tailscale://tailnet/acl",
+      { description: "Current ACL policy (HuJSON with comments preserved)", mimeType: "application/hujson" },
+      tailnetAclResource,
+    );
+  }
+
+  if (resourceRegistered("tailscale_get_dns_configuration")) {
+    server.registerResource(
+      "tailnet-dns",
+      "tailscale://tailnet/dns",
+      {
+        description: "DNS configuration including nameservers, search paths, split DNS, and MagicDNS status",
+        mimeType: "application/json",
+      },
+      tailnetDnsResource,
+    );
+  }
 
   const transport = new StdioServerTransport();
   // Non-TLA connect: the binary build bundles to CJS via esbuild, which cannot

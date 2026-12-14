@@ -191,7 +191,16 @@ async function conductMcpSession(extraEnv: Record<string, string>): Promise<McpS
     // the server in a state no real session ever reaches.
     notify("notifications/initialized");
     const tools = await request("tools/list");
-    const resources = await request("resources/list");
+    // A filter that removes every resource-backed group leaves the server with
+    // no resources, and the SDK then does not advertise the resources
+    // capability at all -- resources/list answers Method not found. Treat that
+    // as the empty list it is, rather than failing the session.
+    let resources: Record<string, unknown> = {};
+    try {
+      resources = await request("resources/list");
+    } catch (err) {
+      if (!/Method not found/.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
     // Cast then default, rather than defaulting an `unknown` and casting the
     // union: these fields come off a JSON-RPC result bag typed as
     // Record<string, unknown>, and the assertions are what actually check them.
@@ -577,6 +586,38 @@ describe("MCP protocol surface", () => {
       [...registryToolNames({}), "tailscale_tool_groups"].sort(),
       "tools/list disagrees with the tool registry plus the always-on catalog",
     );
+  });
+
+  it("drops a resource whose read tool the load filter removed", { timeout: 30_000 }, async () => {
+    // TAILSCALE_TOOLS=devices loads only devices: the status, ACL and DNS
+    // resources would still expose those areas via resources/read unless the
+    // resource registration follows the same filter as the tools.
+    const session = await conductMcpSession({ ...API_KEY, TAILSCALE_TOOLS: "devices" });
+    assert.deepEqual(
+      session.resources.map((r) => r.uri),
+      ["tailscale://tailnet/devices"],
+      "resources must follow the TAILSCALE_TOOLS load filter",
+    );
+    const readonly = await conductMcpSession({ ...API_KEY, TAILSCALE_READONLY: "1" });
+    assert.equal(readonly.resources.length, 4, "readonly keeps every resource (all four are read-only)");
+  });
+
+  it("follows TAILSCALE_PROFILE for resources and advertises none when the filter leaves none", {
+    timeout: 30_000,
+  }, async () => {
+    // minimal = status, devices, audit: three of the four resource anchors are
+    // in it (status, devices), acl and dns are not.
+    const minimal = await conductMcpSession({ ...API_KEY, TAILSCALE_PROFILE: "minimal" });
+    assert.deepEqual(
+      minimal.resources.map((r) => r.uri).sort(),
+      ["tailscale://tailnet/devices", "tailscale://tailnet/status"],
+      "resources must follow the TAILSCALE_PROFILE load filter",
+    );
+    // audit carries no resource anchor: the SDK then does not advertise the
+    // resources capability, and the session helper's Method-not-found catch
+    // leaves the list empty.
+    const none = await conductMcpSession({ ...API_KEY, TAILSCALE_TOOLS: "audit" });
+    assert.deepEqual(none.resources, [], "a filter with no resource-backed group registers no resources");
   });
 });
 

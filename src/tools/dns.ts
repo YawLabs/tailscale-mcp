@@ -193,7 +193,7 @@ export const dnsTools = [
   {
     name: "tailscale_set_dns_configuration",
     description:
-      "Set the unified DNS configuration for your tailnet in a single call. Replaces all DNS settings (nameservers, search paths, split DNS, MagicDNS preference). This is a replace-all endpoint: pass every top-level field you want to keep, because a field you omit may be cleared rather than left alone.\n\nWARNING: the wire field names this tool sends (dns, splitDns, magicDNS) are NOT verified against the live API and may not be the names it defines. If the API ignores them, a successful call could write an EMPTY configuration and wipe the tailnet's DNS settings. Always read the result back with the get-DNS-configuration tool after calling this tool.",
+      "Set the unified DNS configuration for your tailnet in a single call. Replaces all DNS settings (nameservers, search paths, split DNS, MagicDNS preference). This is a replace-all endpoint: pass every top-level field you want to keep, because a field you omit may be cleared rather than left alone.\n\nThe request body uses the API's own field names: nameservers (array of {address, useWithExitNode?}), splitDNS (domain -> array of resolver objects), searchPaths (array of strings), preferences ({magicDNS, overrideLocalDNS}).",
     annotations: {
       title: "Set DNS configuration (unified)",
       readOnlyHint: false,
@@ -204,41 +204,55 @@ export const dnsTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      dns: z.array(z.string()).optional().describe("List of DNS server IP addresses"),
-      searchPaths: z.array(z.string()).optional().describe("List of DNS search domains"),
-      // `.nullable()` to match the PUT/PATCH split-dns siblings above: the
-      // spec's SplitDns schema types each value as an array OR null.
-      splitDns: z
-        .record(z.string(), z.array(z.string()).nullable())
+      nameservers: z
+        .array(
+          z.object({
+            address: z.string().min(1).describe("Nameserver IP address"),
+            useWithExitNode: z.boolean().optional().describe("Use this nameserver with exit nodes"),
+          }),
+        )
         .optional()
-        .describe("Map of domain to nameserver list for split DNS, or to null to clear that domain"),
-      magicDNS: z.boolean().optional().describe("Whether to enable MagicDNS"),
+        .describe("Nameservers for the tailnet (array of {address, useWithExitNode?})"),
+      searchPaths: z.array(z.string()).optional().describe("List of DNS search domains"),
+      splitDNS: z
+        .record(
+          z.string(),
+          z.array(
+            z.object({
+              address: z.string().min(1).describe("Nameserver IP address"),
+              useWithExitNode: z.boolean().optional().describe("Use this nameserver with exit nodes"),
+            }),
+          ),
+        )
+        .optional()
+        .describe("Map of domain to resolver objects for split DNS"),
+      preferences: z
+        .object({
+          magicDNS: z.boolean().optional().describe("Whether to enable MagicDNS"),
+          overrideLocalDNS: z.boolean().optional().describe("Whether to override local DNS"),
+        })
+        .optional()
+        .describe("DNS preferences"),
     }),
-    // UNVERIFIED: whether an omitted top-level field is preserved or cleared by
-    // the API on a partial body has never been probed live here. The description
-    // warns the caller it MAY be cleared rather than promising a merge -- the
-    // safe reading of a replace-all endpoint -- because claiming preservation we
-    // have not observed is how a silent wipe gets shipped.
-    //
-    // UNVERIFIED (finding C2, probe P4c --
-    // scripts/lib/probe-plans/p4c-dns-config-current-shape.mjs): the body keys
-    // `dns` / `splitDns` / `magicDNS` may not be keys the API defines (only
-    // `searchPaths` is confirmed). If the server decodes into its config struct
-    // and the unknown keys bind to nothing, a 200 here writes an EMPTY config
-    // over live DNS. The description tells the caller to read back with
-    // tailscale_get_dns_configuration until P4c settles the wire names.
+    // Body shape from the official Go client's DNSConfiguration struct
+    // (tailscale-client-go-v2 dns.go): nameservers, splitDNS, searchPaths,
+    // preferences. The earlier revision sent dns/splitDns/magicDNS, which the
+    // API does not define; this matches the GET response this tool's sibling
+    // returns.
     handler: async (input: {
-      dns?: string[];
+      nameservers?: { address: string; useWithExitNode?: boolean }[];
       searchPaths?: string[];
-      splitDns?: Record<string, string[] | null>;
-      magicDNS?: boolean;
+      splitDNS?: Record<string, { address: string; useWithExitNode?: boolean }[]>;
+      preferences?: { magicDNS?: boolean; overrideLocalDNS?: boolean };
     }) => {
       const body: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(input)) {
         if (value !== undefined) body[key] = value;
       }
       if (Object.keys(body).length === 0) {
-        throw new Error("No fields to update. Provide at least one of: dns, searchPaths, splitDns, magicDNS.");
+        throw new Error(
+          "No fields to update. Provide at least one of: nameservers, searchPaths, splitDNS, preferences.",
+        );
       }
       return apiPost(`/tailnet/${getTailnet()}/dns/configuration`, body);
     },

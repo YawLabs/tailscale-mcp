@@ -23,7 +23,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `tailscale_create_service` creates a Tailscale Service (`PUT /vip-services/{name}`). The existing service tools now use the `/vip-services` path the Go client and Terraform provider use, and ports are `"tcp:<port>"` strings (tcp only) instead of `{protocol, port}` objects; `tailscale_update_service` accepts `comment` and drops the phantom `autoApproveHosts` field.
+- `tailscale_set_log_stream_config` accepts `destinationType: "gcs"` (Google Cloud Storage: `gcsBucket`, `gcsCredentials`, optional `gcsKeyPrefix` / `gcsScopes`).
+- Six more opt-in local-CLI tools: `tailscale_local_whois`, `tailscale_local_ip`, `tailscale_dns_status`, `tailscale_dns_query`, `tailscale_lock_status`, `tailscale_lock_log` (all read-only; local-cli goes from 6 to 12 tools).
+- `TAILSCALE_OAUTH_SCOPES` sends a `scope` request on the OAuth token exchange: space- or comma-separated scopes, per Tailscale's OAuth-client docs. Unset sends no `scope` and keeps the client's full grant. What the minted token is granted has not been verified live (probe P15). Granted in the sandbox allow-list.
+
+### Changed
+- `tailscale_update_key` reads the key first to learn its `keyType` and sends `keyType` on the PUT (the Go client's shape), and refuses federated-only fields (`issuer`, `subject`, `audience`, `customClaimRules`) on a non-federated key before sending anything.
+- `tailscale_set_dns_configuration` now sends the API's field names — `nameservers` (`{address, useWithExitNode?}`), `splitDNS` (domain → resolver objects), `searchPaths`, `preferences` (`{magicDNS, overrideLocalDNS}`) — instead of `dns` / `splitDns` / `magicDNS`, which the API does not define. This changes the tool's input shape.
+- MCP resources follow the tool load filter: a resource whose read tool was filtered out by `TAILSCALE_TOOLS` / `TAILSCALE_PROFILE` is no longer registered (readonly mode keeps all four).
+- `TAILSCALE_DEBUG` request logs redact secret-looking query parameters (`token`, `key`, `secret`, `auth`, `code`, `password`, `signature`).
+- `tailscale_create_oauth_app` description drops the "unverified" caveat: the request field is `redirectUris` and the response reports `redirectURIs` per Tailscale's device-provisioning docs.
+
 ### Fixed
+- A local-CLI call waiting for a concurrency slot now times out instead of hanging forever behind a stuck `tailscale` child (bounded by the call's timeout plus 1s).
 - `release.sh` now checks that the whole `MCP_REGISTRY_TOKEN` value is a well-formed classic PAT (`ghp_` followed by letters and digits), not just that it starts with `ghp_`. A bare `ghp_` or a token with a trailing carriage return (an `export` line saved with Windows line endings in `~/.bash_profile`) used to pass pre-flight and then fail at the MCP Registry login, after npm and the GitHub release had shipped. It is now refused in pre-flight with a message that names the likely cause, and an unset token's message notes that `~/.bash_profile` is read by login shells only.
 - `release.sh` passes the token to `mcp-publisher login github` in the `MCP_GITHUB_TOKEN` environment variable instead of on the command line, so the PAT no longer appears in the process list during the login.
 

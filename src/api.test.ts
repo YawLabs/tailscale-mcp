@@ -682,6 +682,60 @@ describe("API client", () => {
       const params = new URLSearchParams(tokenBodies[0]);
       assert.equal(params.get("client_id"), "client-id");
       assert.equal(params.get("client_secret"), "client-secret");
+      assert.equal(params.get("scope"), null, "no scope is sent unless TAILSCALE_OAUTH_SCOPES is set");
+    });
+
+    it("should send TAILSCALE_OAUTH_SCOPES as the scope form field, normalized to space-delimited", async () => {
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "client-id";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "client-secret";
+      process.env.TAILSCALE_OAUTH_SCOPES = " devices:core:read, dns:read  ";
+      const tokenBodies: string[] = [];
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/oauth/token")) {
+          tokenBodies.push(init?.body as string);
+          return mockFetchResponse(200, { access_token: "tkn", expires_in: 3600 });
+        }
+        return mockFetchResponse(200, {});
+      };
+      try {
+        await apiModule.apiGet("/test");
+      } finally {
+        delete process.env.TAILSCALE_OAUTH_SCOPES;
+      }
+      assert.equal(tokenBodies.length, 1);
+      assert.equal(new URLSearchParams(tokenBodies[0]).get("scope"), "devices:core:read dns:read");
+    });
+
+    it("omits scope when TAILSCALE_OAUTH_SCOPES is blank or only separators", async () => {
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "client-id";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "client-secret";
+      for (const blank of ["   ", ",", " , , "]) {
+        apiModule.__resetOAuthTokenCacheForTests();
+        process.env.TAILSCALE_OAUTH_SCOPES = blank;
+        const tokenBodies: string[] = [];
+        globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.includes("/oauth/token")) {
+            tokenBodies.push(init?.body as string);
+            return mockFetchResponse(200, { access_token: "tkn", expires_in: 3600 });
+          }
+          return mockFetchResponse(200, {});
+        };
+        try {
+          await apiModule.apiGet("/test");
+        } finally {
+          delete process.env.TAILSCALE_OAUTH_SCOPES;
+        }
+        assert.equal(tokenBodies.length, 1);
+        assert.equal(
+          new URLSearchParams(tokenBodies[0]).get("scope"),
+          null,
+          `blank value ${JSON.stringify(blank)} must omit scope entirely`,
+        );
+      }
     });
 
     it("should reject OAuth credentials that are whitespace-only", async () => {
@@ -3213,6 +3267,43 @@ describe("API client", () => {
         lines.some((l) => l.includes("[tailscale-mcp]") && l.includes("GET")),
         `expected GET log line, got: ${JSON.stringify(lines)}`,
       );
+    });
+
+    it("should redact secret-looking query parameters in the logged URL", async () => {
+      process.env.TAILSCALE_DEBUG = "1";
+      const originalErr = console.error;
+      const lines: string[] = [];
+      console.error = (...args: unknown[]) => lines.push(args.join(" "));
+      try {
+        globalThis.fetch = async () => mockFetchResponse(200, {});
+        await apiModule.apiGet("/test?token=abc123&end=2&apiKey=zzz");
+      } finally {
+        console.error = originalErr;
+        delete process.env.TAILSCALE_DEBUG;
+      }
+      const logged = lines.join("\n");
+      assert.ok(!logged.includes("abc123"), `token value leaked into debug log: ${logged}`);
+      assert.ok(!logged.includes("zzz"), `apiKey value leaked into debug log: ${logged}`);
+      assert.ok(logged.includes("end=2"), `non-secret query param must stay for debugging: ${logged}`);
+    });
+
+    it("redacts secret-looking parameters case-insensitively", async () => {
+      process.env.TAILSCALE_DEBUG = "1";
+      const originalErr = console.error;
+      const lines: string[] = [];
+      console.error = (...args: unknown[]) => lines.push(args.join(" "));
+      try {
+        globalThis.fetch = async () => mockFetchResponse(200, {});
+        await apiModule.apiGet("/test?Token=UP123&Secret=Sec456&CODE=Cod789&keep=ok");
+      } finally {
+        console.error = originalErr;
+        delete process.env.TAILSCALE_DEBUG;
+      }
+      const logged = lines.join("\n");
+      for (const leaked of ["UP123", "Sec456", "Cod789"]) {
+        assert.ok(!logged.includes(leaked), `${leaked} leaked into debug log: ${logged}`);
+      }
+      assert.ok(logged.includes("keep=ok"), `non-secret param must stay: ${logged}`);
     });
 
     it("should be silent when unset", async () => {

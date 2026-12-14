@@ -9,7 +9,7 @@ One click adds this to your local Yaw MCP config so it's available in every Yaw 
 [![GitHub stars](https://img.shields.io/github/stars/YawLabs/tailscale-mcp)](https://github.com/YawLabs/tailscale-mcp/stargazers)
 [![Release](https://img.shields.io/badge/release-local-blue)](./release.sh)
 
-**Ask your agent questions about your tailnet and have it act on the answers.** 97 admin-API tools + 6 optional local-CLI diagnostics + 1 always-on catalog tool + 4 resources spanning the [Tailscale v2 API](https://tailscale.com/api) — devices, ACLs, DNS, keys and trust credentials, users, invites, webhooks, log streaming, posture, services, and organization tailnets. Backed by 1900+ unit tests and an opt-in live-tailnet integration suite.
+**Ask your agent questions about your tailnet and have it act on the answers.** 98 admin-API tools + 12 optional local-CLI diagnostics + 1 always-on catalog tool + 4 resources spanning the [Tailscale v2 API](https://tailscale.com/api) — devices, ACLs, DNS, keys and trust credentials, users, invites, webhooks, log streaming, posture, services, and organization tailnets. Backed by 1900+ unit tests and an opt-in live-tailnet integration suite.
 
 Built and maintained by [Yaw Labs](https://yaw.sh).
 
@@ -120,7 +120,7 @@ That's it. Now ask your agent:
 
 ## Too many tools? Subset them.
 
-97 tools is a lot. If you've already got a dozen MCP servers and your client is feeling heavy, trim what this one exposes. Three knobs, combinable:
+98 tools is a lot. If you've already got a dozen MCP servers and your client is feeling heavy, trim what this one exposes. Three knobs, combinable:
 
 > The `env` blocks below show only the variable under discussion. Your credentials come from the environment, as set in [Quick start](#quick-start) — keep them in your shell profile rather than in the client's JSON config, which is world-readable on most systems and easy to commit by accident.
 
@@ -136,7 +136,7 @@ That's it. Now ask your agent:
 
 - **`minimal`** (20 tools) — `status`, `devices`, `audit`. Observe the tailnet, read the audit log.
 - **`core`** (52 tools) — adds `acl`, `dns`, `keys`, `users`. The day-to-day admin surface.
-- **`full`** (97 tools, default) — everything. Same as omitting the env var.
+- **`full`** (98 tools, default) — everything. Same as omitting the env var.
 
 Profile names are case-insensitive and ignore surrounding whitespace (`Core` selects `core`). The group names in `TAILSCALE_TOOLS` and `TAILSCALE_WRITE_GROUPS` are case-sensitive.
 
@@ -235,7 +235,7 @@ needs no credentials, so it works even when the server is misconfigured.
 }
 ```
 
-That serves all 41 read tools plus the 18 writes in `devices` and `keys`, and withholds the other 38 writes — the ACL, DNS, users, tailnet, webhooks, posture, services, invites, org-tailnets and log-streaming writes are simply not registered. Unset means no write gate, which is the shipped default.
+That serves all 41 read tools plus the 18 writes in `devices` and `keys`, and withholds the other 39 writes — the ACL, DNS, users, tailnet, webhooks, posture, services, invites, org-tailnets and log-streaming writes are simply not registered. Unset means no write gate, which is the shipped default.
 
 > **Read this first: this filters the tool list, not your API token.** The server still holds one credential with full tailnet authority in every configuration. An agent that also has a shell can `curl api.tailscale.com` with that same token and do everything this knob withheld. Scope the Tailscale OAuth client itself to the areas you actually need ([scopes per tool group](#oauth-scopes-by-tool-group)) — that bound survives outside this process; this one does not. `TAILSCALE_WRITE_GROUPS` is the low-friction complement to credential scoping, not a replacement for it.
 
@@ -247,7 +247,7 @@ Group names are the same ones `TAILSCALE_TOOLS` uses. Writes per group:
 |---|---|---|---|
 | `devices` | 13 | `webhooks` | 5 |
 | `invites` | 7 | `posture` | 3 |
-| `dns` | 6 | `services` | 3 |
+| `dns` | 6 | `services` | 4 |
 | `keys` | 5 | `tailnet` | 3 |
 | `users` | 5 | `log-streaming` | 3 |
 | `org-tailnets` | 2 | `acl` | 1 |
@@ -276,7 +276,7 @@ It bounds **where** an agent may write. It does not bound **severity within** a 
 |---|---|
 | Unset, empty, whitespace, or commas-only | No write gate. `-e VAR` with no value must not silently revoke every write. |
 | `TAILSCALE_READONLY=1` also set | Readonly wins; banner says `readonly (TAILSCALE_WRITE_GROUPS ignored)`. |
-| A name is misspelled (`devises`) | **Grants nothing** and names the typo. Unlike `TAILSCALE_TOOLS`, there is no fallback — a typo'd write grant that fell back would hand over all 56 writes at the moment you were restricting them. |
+| A name is misspelled (`devises`) | **Grants nothing** and names the typo. Unlike `TAILSCALE_TOOLS`, there is no fallback — a typo'd write grant that fell back would hand over all 57 writes at the moment you were restricting them. |
 | Partly misspelled (`devices,dnss`) | Grants the valid half, warns about the rest. |
 | A granted group is not loaded by `TAILSCALE_TOOLS` / `TAILSCALE_PROFILE` | The grant has no effect; a separate warning says so, since the name is not a typo. |
 | `none`, `all`, `off`, `*` | Not reserved words — they are unknown group names, so they grant nothing. Use `TAILSCALE_READONLY=1` for no writes, or leave this unset for all writes. The server points you at the right spelling. |
@@ -319,7 +319,7 @@ Eleven tools are then advertised with `_meta["anthropic/requiresUserInteraction"
 | `tailscale_rotate_webhook_secret` | The old secret is invalidated at once and never returned again; receivers reject deliveries until updated |
 | `tailscale_set_log_stream_config` | Overwrites the stream destination; its previous credentials are unrecoverable |
 
-The line drawn is **"this server cannot undo it with information you still hold"**, which is narrower than the 27 tools annotated `destructiveHint: true`. `tailscale_suspend_user` is deliberately *excluded* — `tailscale_restore_user` reverses it. So are `tailscale_deauthorize_device` (reversed by `tailscale_authorize_device`) and the replace-all setters, which all have a `get_*` counterpart you can read before writing — except `tailscale_set_log_stream_config`, whose previous destination credentials are gone once it succeeds, which is why it is on the list.
+The line drawn is **"this server cannot undo it with information you still hold"**, which is narrower than the 28 tools annotated `destructiveHint: true`. `tailscale_suspend_user` is deliberately *excluded* — `tailscale_restore_user` reverses it. So are `tailscale_deauthorize_device` (reversed by `tailscale_authorize_device`) and the replace-all setters, which all have a `get_*` counterpart you can read before writing — except `tailscale_set_log_stream_config`, whose previous destination credentials are gone once it succeeds, which is why it is on the list.
 
 **Opt-in on purpose, and read this before turning it on.** In a client mode that never prompts (an unattended agent, a CI run), the flag causes those calls to be **denied** rather than run. That is the right default when a human is at the keyboard and the wrong one when nobody is, so it stays off unless you set it.
 
@@ -345,6 +345,8 @@ Recommended pattern for mcph users: set `TAILSCALE_PROFILE=core` (or narrower) i
 The server checks for an API key first, then falls back to OAuth. If neither is set, tools return a clear error telling you what to configure — the server still starts, so your MCP client doesn't loop restarting.
 
 **Tailnet:** Uses the credential's own tailnet (`-`) automatically, which is what most setups want. To name one explicitly, set `TAILSCALE_TAILNET` to the **Tailnet ID** shown under [Settings > General](https://console.tailscale.com/admin/settings/general) in the admin console — it looks like `T1234CNTRL`. Tailnets created before October 2025 can still use their legacy organization name; newer ones have no such name to use. Per the OpenAPI spec, the Tailnet ID is the preferred identifier either way.
+
+**`TAILSCALE_OAUTH_SCOPES`** — optional, space- or comma-separated scopes to request on the OAuth token exchange (e.g. `devices:core:read dns:read`), sent as the standard `scope` form field. Per Tailscale's OAuth-client docs the endpoint accepts `scope` and the client must hold every scope requested; what the server actually grants in the minted token has not been verified live here (probe P15), so treat this as a request rather than a guarantee. Unset means no `scope` is sent and the token carries the client's full grant.
 
 **`TAILSCALE_OAUTH_TAILNET`** — target an **API-only tailnet** (one created by `tailscale_create_org_tailnet`). Those tailnets are not reachable with a plain client-credentials exchange: you authenticate with an OAuth client belonging to the *creating* tailnet (`all` scope) and the target rides on the token request. Set this to the new tailnet's id. Deliberately separate from `TAILSCALE_TAILNET` so the default token exchange is unchanged for everyone else. If you set this, leave `TAILSCALE_TAILNET` unset (or `-`) so tool requests follow the token — pointing the two at different tailnets makes every tailnet-scoped tool return 403, and the server warns about it at startup.
 
@@ -401,7 +403,7 @@ Scopes are taken from Tailscale's [OpenAPI spec](https://tailscale.com/api) as o
 
 Most tools talk to the Tailscale v2 admin API — they describe **the tailnet**. Sometimes you want to ask about **this machine's** view: is it actually connected? What DERP region is it on? How far is `my-laptop` from here? Those answers come from the local `tailscale` binary, not the admin API.
 
-Set `TAILSCALE_LOCAL_CLI=1` (in your shell or `.mcp.json` `env` block) to add 6 read-only diagnostic tools:
+Set `TAILSCALE_LOCAL_CLI=1` (in your shell or `.mcp.json` `env` block) to add 12 read-only diagnostic tools:
 
 | Tool | Equivalent CLI command | Use it for |
 |---|---|---|
@@ -411,6 +413,12 @@ Set `TAILSCALE_LOCAL_CLI=1` (in your shell or `.mcp.json` `env` block) to add 6 
 | `tailscale_local_version` | `tailscale version` | Which client version is actually running |
 | `tailscale_local_whoami` | `tailscale whoami` | Which user and device this machine is authenticated as (needs tailscale >= 1.102.1) |
 | `tailscale_local_service_list` | `tailscale service list` | Tailscale Services visible to *this* node (needs tailscale >= 1.102.1) |
+| `tailscale_local_whois` | `tailscale whois --json <ip>` | Which machine and user own a Tailscale IP |
+| `tailscale_local_ip` | `tailscale ip [-4\|-6] [target]` | This node's addresses, or a peer/service's |
+| `tailscale_dns_status` | `tailscale dns status --json` | MagicDNS, split-DNS routes, OS resolver |
+| `tailscale_dns_query` | `tailscale dns query --json <name> [type]` | Resolve a name through Tailscale's resolver |
+| `tailscale_lock_status` | `tailscale lock status --json` | Whether Tailnet Lock is enabled + this node's lock key |
+| `tailscale_lock_log` | `tailscale lock log --json [--limit N]` | Recent tailnet-lock changes |
 
 Requirements: the `tailscale` binary has to be findable. The default install paths below are checked first, and `PATH` is used only when none of them exists — so a copy at one of those paths wins over a different `tailscale` earlier on your `PATH`. `TAILSCALE_BINARY` overrides both with an absolute path of your choosing.
 
@@ -423,11 +431,11 @@ Requirements: the `tailscale` binary has to be findable. The default install pat
 
 The MCP server doesn't need root to run these — they're all diagnostic, not state-mutating. Operations that would need elevation (`tailscale up`, `set --advertise-routes`, `lock sign`) are deliberately not exposed.
 
-When opt-in is on, the startup banner reflects it: `@yawlabs/tailscale-mcp v0.23.4 ready (103 tools + catalog, local-cli=on)` — the 6 local CLI tools are additive on top of the default 97.
+When opt-in is on, the startup banner reflects it: `@yawlabs/tailscale-mcp v0.23.4 ready (110 tools + catalog, local-cli=on)` — the 12 local CLI tools are additive on top of the default 98.
 
 ## Resources (4)
 
-MCP Resources expose read-only data clients can browse without a tool call.
+MCP Resources expose read-only data clients can browse without a tool call. Each resource follows the same load filter as the tools: narrowing with `TAILSCALE_TOOLS` or `TAILSCALE_PROFILE` removes the resource whose group's read tool was filtered out (`TAILSCALE_READONLY` keeps all four, since every resource is read-only).
 
 | Resource | URI | Description |
 |----------|-----|-------------|
@@ -436,7 +444,7 @@ MCP Resources expose read-only data clients can browse without a tool call.
 | ACL Policy | `tailscale://tailnet/acl` | Full ACL policy (HuJSON preserved) |
 | DNS Config | `tailscale://tailnet/dns` | Nameservers, search paths, split DNS, MagicDNS |
 
-## Tools (97 + 6 opt-in)
+## Tools (98 + 12 opt-in)
 
 <details>
 <summary><strong>Status</strong> (1 tool)</summary>
@@ -578,11 +586,12 @@ MCP Resources expose read-only data clients can browse without a tool call.
 </details>
 
 <details>
-<summary><strong>Tailscale Services</strong> (7 tools)</summary>
+<summary><strong>Tailscale Services</strong> (8 tools)</summary>
 
 | Tool | Description |
 |------|-------------|
 | `tailscale_list_services` | List all Tailscale Services in your tailnet |
+| `tailscale_create_service` | Create a service (PUT is create-or-update; replaces an existing service of the same name) |
 | `tailscale_get_service` | Get details for a specific service |
 | `tailscale_update_service` | Update a service's configuration |
 | `tailscale_delete_service` | Delete a service |
@@ -617,7 +626,7 @@ the admin console. Set `TAILSCALE_OAUTH_TAILNET` to operate on one.
 |------|-------------|
 | `tailscale_list_log_stream_configs` | List log streaming configurations (both audit and network) |
 | `tailscale_get_log_stream_config` | Get log streaming config for a log type |
-| `tailscale_set_log_stream_config` | Set where logs are sent (Axiom, CrowdStrike, Datadog, Splunk, S3, etc.) |
+| `tailscale_set_log_stream_config` | Set where logs are sent (Axiom, CrowdStrike, Datadog, Splunk, S3, GCS, etc.) |
 | `tailscale_delete_log_stream_config` | Delete a log streaming configuration |
 | `tailscale_get_log_stream_status` | Check if log streaming is delivering successfully |
 | `tailscale_create_aws_external_id` | Create/get the AWS external ID for S3 role-based log streaming (`reusable`, default true, returns the same ID until it is linked) |
@@ -663,7 +672,7 @@ the admin console. Set `TAILSCALE_OAUTH_TAILNET` to operate on one.
 </details>
 
 <details>
-<summary><strong>Local CLI</strong> (6 tools, opt-in) — see <a href="#local-cli-integration-opt-in">Local CLI integration</a></summary>
+<summary><strong>Local CLI</strong> (12 tools, opt-in) — see <a href="#local-cli-integration-opt-in">Local CLI integration</a></summary>
 
 | Tool | Description |
 |------|-------------|
@@ -673,6 +682,12 @@ the admin console. Set `TAILSCALE_OAUTH_TAILNET` to operate on one.
 | `tailscale_local_version` | Local `tailscale` binary version |
 | `tailscale_local_whoami` | Which user and device this machine is authenticated as (needs tailscale >= 1.102.1) |
 | `tailscale_local_service_list` | Tailscale Services visible to *this* node (needs tailscale >= 1.102.1) |
+| `tailscale_local_whois` | Identify the machine and user behind a Tailscale IP |
+| `tailscale_local_ip` | This node's Tailscale addresses, or a peer/service's |
+| `tailscale_dns_status` | Local DNS resolution status (MagicDNS, split DNS, OS resolver) |
+| `tailscale_dns_query` | Resolve a name through Tailscale's local resolver |
+| `tailscale_lock_status` | Whether Tailnet Lock is enabled and this node's lock key |
+| `tailscale_lock_log` | Recent tailnet-lock changes this node knows about |
 
 </details>
 
@@ -738,7 +753,7 @@ This shows a read-only banner in the Tailscale Admin Console pointing to your re
 
 ## Running on oam.js (optional)
 
-[oam.js](https://oamjs.org) runs this server unmodified, and the `tailscale-mcp` command only ever uses the **latest oam release, currently 0.23.1**. Verified against the published oam 0.23.1: full MCP handshake, all 97 admin-API tools plus `tailscale_tool_groups`, all 4 resources, identical error responses, and a clean stdout protocol stream — from the shipped bundle *and* straight from the TypeScript source with no build step.
+[oam.js](https://oamjs.org) runs this server unmodified, and the `tailscale-mcp` command only ever uses the **latest oam release, currently 0.23.1**. Verified against the published oam 0.23.1: full MCP handshake, all 98 admin-API tools plus `tailscale_tool_groups`, all 4 resources, identical error responses, and a clean stdout protocol stream — from the shipped bundle *and* straight from the TypeScript source with no build step.
 
 **oam 0.23.1 is the minimum.** A floor matters here: releases before 0.9.0 ran `child_process.execFile` arguments through a shell, re-splitting them on whitespace and executing shell metacharacters inside an argument, and this server shells out to the `tailscale` binary across its local-CLI tools, so that was a reachable bug rather than a theoretical one.
 

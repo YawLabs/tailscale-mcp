@@ -285,6 +285,46 @@ describe("Local CLI runner (runTailscaleCli)", () => {
     assert.equal(after.ok, true, "a slot must still be free after the throwing calls");
   });
 
+  it("a call waiting for a slot times out instead of hanging behind stuck spawns", async () => {
+    // Four spawns that never call back hold every slot. A fifth call used to
+    // wait in the queue forever; it must instead resolve ok:false with kind
+    // "timeout" after its own budget (short here) plus the 1s grace, and a
+    // later call must still get through once a slot is freed.
+    const stuck: Array<() => void> = [];
+    let spawns = 0;
+    installFakeExec((_file, _args, _options, cb) => {
+      spawns++;
+      // The first four are held open; anything that starts after one is freed
+      // (the sixth call) completes on its own.
+      if (spawns <= 4) stuck.push(() => cb(null, "ok\n", ""));
+      else setImmediate(() => cb(null, "ok\n", ""));
+    });
+    try {
+      const firstFour = Array.from({ length: 4 }, () => runTailscaleCli(["status"], { timeoutMs: 50 }));
+      const fifth = await runTailscaleCli(["status"], { timeoutMs: 50 });
+      assert.equal(fifth.ok, false);
+      assert.equal(fifth.kind, "timeout");
+      assert.match(fifth.error ?? "", /waited \d+ms for a local-CLI concurrency slot/);
+      // The timed-out waiter must be out of the queue: a sixth call queued now
+      // has to receive the slot the first freed spawn hands over, rather than
+      // the slot going to the dead waiter and this one waiting forever.
+      const sixth = runTailscaleCli(["status"], { timeoutMs: 5_000 });
+      const releaseOne = stuck.shift();
+      releaseOne?.();
+      const sixthRes = await sixth;
+      assert.equal(sixthRes.ok, true, "a waiter queued after a timed-out one must still get the freed slot");
+      // Free the remaining stuck spawns so the suite is not left with a full queue.
+      for (const release of stuck.splice(0)) release();
+      const results = await Promise.all(firstFour);
+      assert.ok(
+        results.every((r) => r.ok),
+        "the four stuck-then-released calls complete normally",
+      );
+    } finally {
+      for (const release of stuck.splice(0)) release();
+    }
+  });
+
   it("respects TAILSCALE_BINARY override", async () => {
     process.env.TAILSCALE_BINARY = "/opt/custom/tailscale";
     installFakeExec((file, _args, _options, cb) => {
@@ -625,6 +665,32 @@ describe("Local CLI tool handlers", () => {
         `--active cannot make a slow call finish, so it must not be suggested here, got: ${res.error}`,
       );
     });
+
+    it("does not add the peer-map hint when the timeout was a concurrency-slot wait", async () => {
+      // The runner returns kind "timeout" for a queue wait too; that failure is
+      // not a slow status call, so the peers:false advice must stay off it.
+      const { localStatusHint } = await import("./tools/local-cli.js");
+      const queueWait = {
+        ok: false,
+        kind: "timeout" as const,
+        error:
+          "'tailscale status --json' waited 31000ms for a local-CLI concurrency slot (4 spawns in flight) and timed out.",
+      };
+      assert.equal(localStatusHint(queueWait), null);
+      const spawnTimeout = {
+        ok: false,
+        kind: "timeout" as const,
+        error: "'tailscale status --json' timed out after 30000ms",
+      };
+      assert.match(localStatusHint(spawnTimeout) ?? "", /peers:false/);
+    });
+
+    it("localStatusHint returns null for a success and for a non-timeout failure", async () => {
+      const { localStatusHint } = await import("./tools/local-cli.js");
+      assert.equal(localStatusHint({ ok: true }), null);
+      assert.equal(localStatusHint({ ok: false, error: "exit 1" }), null);
+      assert.equal(localStatusHint({ ok: false, kind: "other", error: "x" }), null);
+    });
   });
 
   describe("tailscale_ping", () => {
@@ -900,6 +966,123 @@ describe("Local CLI tools requiring tailscale >= 1.102.1", () => {
     assert.equal(res.ok, true);
   });
 
+  it("tailscale_local_whois invokes `tailscale whois --json <ip>` and rejects non-IPs", async () => {
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, JSON.stringify({ Node: { Name: "woods.tail.ts.net." } }), ""));
+    });
+    const tool = findToolByName(localCliTools, "tailscale_local_whois");
+    const handler = tool.handler as (input: { ip: string }) => Promise<{ ok: boolean; data?: unknown }>;
+    const res = await handler({ ip: "100.64.0.1" });
+    assert.deepEqual(captured?.args, ["whois", "--json", "100.64.0.1"]);
+    assert.equal(res.ok, true);
+    await assert.rejects(() => handler({ ip: "not-an-ip" }), /Invalid IP address/);
+    await assert.rejects(() => handler({ ip: "--flag" }), /Invalid IP address/);
+  });
+
+  it("tailscale_local_ip invokes `tailscale ip` with optional family and target", async () => {
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, "100.64.0.2\n", ""));
+    });
+    const tool = findToolByName(localCliTools, "tailscale_local_ip");
+    const handler = tool.handler as (input: { target?: string; family?: "4" | "6" }) => Promise<{
+      ok: boolean;
+      rawBody?: string;
+    }>;
+    await handler({});
+    assert.deepEqual(captured?.args, ["ip"]);
+    await handler({ family: "4" });
+    assert.deepEqual(captured?.args, ["ip", "-4"]);
+    await handler({ family: "6", target: "my-laptop" });
+    assert.deepEqual(captured?.args, ["ip", "-6", "my-laptop"]);
+    await handler({ target: "svc:web" });
+    assert.deepEqual(captured?.args, ["ip", "svc:web"], "a svc: service name is a documented ip target");
+    await assert.rejects(() => handler({ target: "a;rm -rf /" }), /Invalid target/);
+    await assert.rejects(() => handler({ target: "svc:" }), /Invalid target/);
+    await assert.rejects(() => handler({ target: "svc:-x" }), /Invalid target/);
+  });
+
+  it("tailscale_dns_query's schema does not offer record types the CLI rejects", async () => {
+    // CAA and ANY are refused by `tailscale dns query` ("unknown DNS message
+    // type"), so the advertised JSON Schema enum must not list them.
+    const { z } = await import("zod");
+    const tool = findToolByName(localCliTools, "tailscale_dns_query");
+    const schema = tool.inputSchema as {
+      shape: Record<string, unknown>;
+      safeParse: (v: unknown) => { success: boolean };
+    };
+    const js = z.toJSONSchema(z.object(schema.shape as never), { io: "input", unrepresentable: "any" }) as {
+      properties: { type?: { enum?: string[] } };
+    };
+    const offered = js.properties.type?.enum ?? [];
+    assert.ok(offered.length > 0, "type must still advertise its enum");
+    assert.ok(!offered.includes("CAA"), "CAA is rejected by the CLI");
+    assert.ok(!offered.includes("ANY"), "ANY is rejected by the CLI");
+    assert.ok(offered.includes("AAAA"));
+    assert.equal(schema.safeParse({ name: "example.com", type: "AAAA" }).success, true);
+  });
+
+  it("tailscale_dns_status invokes `tailscale dns status --json`", async () => {
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, JSON.stringify({ TailscaleDNS: true }), ""));
+    });
+    const tool = findToolByName(localCliTools, "tailscale_dns_status");
+    const res = await (tool.handler as () => Promise<{ ok: boolean }>)();
+    assert.deepEqual(captured?.args, ["dns", "status", "--json"]);
+    assert.equal(res.ok, true);
+  });
+
+  it("tailscale_dns_query invokes `tailscale dns query --json <name> [type]` and rejects bad names", async () => {
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, JSON.stringify({ Name: "example.com" }), ""));
+    });
+    const tool = findToolByName(localCliTools, "tailscale_dns_query");
+    const handler = tool.handler as (input: { name: string; type?: string }) => Promise<{ ok: boolean }>;
+    await handler({ name: "example.com" });
+    assert.deepEqual(captured?.args, ["dns", "query", "--json", "example.com"]);
+    await handler({ name: "example.com", type: "AAAA" });
+    assert.deepEqual(captured?.args, ["dns", "query", "--json", "example.com", "AAAA"]);
+    await assert.rejects(() => handler({ name: "a;rm -rf /" }), /Invalid DNS name/);
+  });
+
+  it("tailscale_lock_status invokes `tailscale lock status --json`", async () => {
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, JSON.stringify({ Enabled: false }), ""));
+    });
+    const tool = findToolByName(localCliTools, "tailscale_lock_status");
+    const res = await (tool.handler as () => Promise<{ ok: boolean }>)();
+    assert.deepEqual(captured?.args, ["lock", "status", "--json"]);
+    assert.equal(res.ok, true);
+  });
+
+  it("tailscale_lock_log invokes `tailscale lock log --json` with optional --limit", async () => {
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, JSON.stringify([]), ""));
+    });
+    const tool = findToolByName(localCliTools, "tailscale_lock_log");
+    const handler = tool.handler as (input: { limit?: number }) => Promise<{ ok: boolean }>;
+    await handler({});
+    assert.deepEqual(captured?.args, ["lock", "log", "--json"]);
+    await handler({ limit: 10 });
+    assert.deepEqual(captured?.args, ["lock", "log", "--json", "--limit", "10"]);
+  });
+
+  it("tailscale_lock_log rejects limit values outside 1-500", async () => {
+    const tool = findToolByName(localCliTools, "tailscale_lock_log");
+    const schema = tool.inputSchema as { safeParse: (v: unknown) => { success: boolean } };
+    for (const bad of [0, -1, 501, 1.5]) {
+      assert.equal(schema.safeParse({ limit: bad }).success, false, `limit=${bad} must be rejected`);
+    }
+    assert.equal(schema.safeParse({ limit: 1 }).success, true);
+    assert.equal(schema.safeParse({ limit: 500 }).success, true);
+    assert.equal(schema.safeParse({}).success, true);
+  });
+
   it("surfaces an older client's `unknown subcommand` error verbatim", async () => {
     // The failure an operator on <1.102.1 actually hits. It must reach the agent
     // unmangled so "your client is too old" is distinguishable from "the command
@@ -918,13 +1101,13 @@ describe("Local CLI tools requiring tailscale >= 1.102.1", () => {
   });
 
   it("every local CLI tool runs on the default 30s timeout budget", async () => {
-    // No handler in tools/local-cli.ts passes options.timeoutMs, so all six run
-    // on local-cli-runner.ts's DEFAULT_TIMEOUT_MS. Every other timeout test in this file
+    // No handler in tools/local-cli.ts passes options.timeoutMs, so all of them
+    // run on local-cli-runner.ts's DEFAULT_TIMEOUT_MS. Every other timeout test in this file
     // names its own value, which left the default's VALUE unpinned: a 30_000 ->
     // 3_000 typo, or a new handler that supplies its own tight budget, would ship
     // green and surface only in production, as `tailscale netcheck --format=json`
     // timing out. That command probes DERP regions serially and is the slowest of
-    // the six, so the default is sized for it rather than for status. (Its
+    // the set, so the default is sized for it rather than for status. (Its
     // multi-second envelope is Tailscale's documented behavior, not a figure
     // measured in this repo.)
     const optionsSeen: Array<{ timeout?: number }> = [];
@@ -933,13 +1116,17 @@ describe("Local CLI tools requiring tailscale >= 1.102.1", () => {
       setImmediate(() => cb(null, "{}", ""));
     });
 
+    // Each handler is handed only what its inputSchema requires: ping, whois
+    // and dns_query need a target/name, and the rest accept {} (status takes
+    // optional peers/activeOnly it does not need here).
+    const requiredInput: Record<string, Record<string, unknown>> = {
+      tailscale_ping: { target: "100.64.0.1" },
+      tailscale_local_whois: { ip: "100.64.0.1" },
+      tailscale_dns_query: { name: "example.com" },
+    };
+
     for (const tool of localCliTools) {
-      // Each handler is handed only what its inputSchema declares: only
-      // tailscale_ping reads `target` (and it throws on an invalid one before
-      // reaching execFile, which would show up as a short optionsSeen below);
-      // tailscale_local_status takes optional peers/activeOnly it does not need
-      // here; the rest declare an empty schema and run the default argv.
-      const input: Record<string, unknown> = tool.name === "tailscale_ping" ? { target: "100.64.0.1" } : {};
+      const input: Record<string, unknown> = requiredInput[tool.name] ?? {};
       const handler = tool.handler as (input: Record<string, unknown>) => Promise<{ ok: boolean }>;
       await handler(input);
     }

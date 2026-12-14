@@ -170,6 +170,24 @@ function getOAuthTailnet(): string | undefined {
 }
 
 /**
+ * Optional scope request for the OAuth token exchange: TAILSCALE_OAUTH_SCOPES,
+ * e.g. "devices:core:read dns:read". Sent as the `scope` form field, which
+ * Tailscale's OAuth-client docs say the endpoint accepts; what the minted token
+ * is actually granted has not been verified live (probe P15), so this is a
+ * request and not a guarantee. Whitespace collapses so "a, b" or "a  b" both
+ * work; unset or blank means no `scope` is sent (the client's full grant, the
+ * prior behavior).
+ */
+function getOAuthScopes(): string | undefined {
+  const raw = process.env.TAILSCALE_OAUTH_SCOPES?.trim();
+  if (!raw) return undefined;
+  return raw
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
  * Lifetime assumed when the token response omits a usable `expires_in`. Short on
  * purpose: long enough that the cache actually serves requests (it must clear the
  * 60s refresh skew below), short enough that a wrong guess costs one extra token
@@ -204,6 +222,7 @@ async function getOAuthAccessToken(
 
   oauthRefreshPromise = (async () => {
     try {
+      const oauthScopes = getOAuthScopes();
       // The tailnet target rides as a query param, not a form field -- the body
       // is the standard client_credentials grant and Tailscale reads `tailnet`
       // off the URL.
@@ -244,6 +263,11 @@ async function getOAuthAccessToken(
             client_id: clientId,
             client_secret: clientSecret,
             grant_type: "client_credentials",
+            // Optional down-scoping: a space-delimited scope list per the
+            // OAuth client docs ("requests to the OAuth token endpoint can
+            // include scope and tags request parameters"). Absent, the token
+            // carries the client's full grant, unchanged from before.
+            ...(oauthScopes ? { scope: oauthScopes } : {}),
           }),
           signal: AbortSignal.timeout(exchangeTimeoutMs),
         });
@@ -926,6 +950,23 @@ export function __resetConcurrencyStateForTests(): void {
   concurrencyQueue.length = 0;
 }
 
+/**
+ * Strip any query parameter that looks like a secret before a URL reaches the
+ * stderr debug log. No credential travels in a query string today, but the log
+ * is a durable record (bug reports paste it) and the guard costs one regex.
+ */
+function redactUrlForLog(url: string): string {
+  try {
+    const u = new URL(url);
+    for (const key of [...u.searchParams.keys()]) {
+      if (/token|secret|key|auth|code|password|signature/i.test(key)) u.searchParams.set(key, "REDACTED");
+    }
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
 function debugLog(...parts: unknown[]): void {
   if (envFlagOn(process.env.TAILSCALE_DEBUG)) {
     console.error("[tailscale-mcp]", ...parts);
@@ -1245,7 +1286,7 @@ export async function apiRequest<T = unknown>(
   const url = isAbsolute ? path : `${BASE_URL}${path}`;
 
   const startedAt = Date.now();
-  debugLog(`${method} ${url}`);
+  debugLog(`${method} ${redactUrlForLog(url)}`);
 
   const isRetryable = RETRYABLE_METHODS.has(method.toUpperCase());
   const requestBudgetMs = getRequestBudgetMs();

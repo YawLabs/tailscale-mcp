@@ -52,9 +52,9 @@ const EXPECTED_MODULE_COUNTS: Array<[string, ReadonlyArray<unknown>, number]> = 
   ["postureTools", postureTools, 5],
   ["auditTools", auditTools, 2],
   ["inviteTools", inviteTools, 11],
-  ["serviceTools", serviceTools, 7],
+  ["serviceTools", serviceTools, 8],
   ["logStreamingTools", logStreamingTools, 7],
-  ["localCliTools", localCliTools, 6],
+  ["localCliTools", localCliTools, 12],
 ];
 
 const EXPECTED_TOTAL = EXPECTED_MODULE_COUNTS.reduce((sum, [, , count]) => sum + count, 0);
@@ -144,6 +144,12 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_local_version",
   "tailscale_local_whoami",
   "tailscale_local_service_list",
+  "tailscale_local_whois",
+  "tailscale_local_ip",
+  "tailscale_dns_status",
+  "tailscale_dns_query",
+  "tailscale_lock_status",
+  "tailscale_lock_log",
 ]);
 
 // The complete destructive surface, pinned by name. Unlike readOnlyHint this
@@ -219,6 +225,7 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_delete_device_invite",
   "tailscale_delete_user_invite",
   // services
+  "tailscale_create_service",
   "tailscale_delete_service",
   "tailscale_update_service",
   // log-streaming
@@ -710,6 +717,7 @@ describe("path-segment ids in devices, services, keys and log-streaming", () => 
     tailscale_set_device_ip: { ipv4: "100.64.0.1" },
     tailscale_update_device_key: { keyExpiryDisabled: true },
     tailscale_update_service: { tags: ["tag:x"] },
+    tailscale_create_service: { ports: ["tcp:443"] },
     tailscale_get_service_device_approval: { serviceName: "svc:web" },
     tailscale_set_service_device_approval: { serviceName: "svc:web", approved: true },
     tailscale_validate_aws_trust_policy: { roleArn: "arn:aws:iam::1:role/r" },
@@ -719,6 +727,7 @@ describe("path-segment ids in devices, services, keys and log-streaming", () => 
     [deviceTools, "tailscale_set_device_posture_attribute", "attributeKey"],
     [deviceTools, "tailscale_delete_device_posture_attribute", "attributeKey"],
     [serviceTools, "tailscale_get_service", "serviceName"],
+    [serviceTools, "tailscale_create_service", "serviceName"],
     [serviceTools, "tailscale_update_service", "serviceName"],
     [serviceTools, "tailscale_list_service_hosts", "serviceName"],
     [serviceTools, "tailscale_get_service_device_approval", "serviceName"],

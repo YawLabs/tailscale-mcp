@@ -141,7 +141,8 @@ describe("full-pass tools-b fixes", () => {
       const { serviceTools } = await import("./tools/services.js");
       const desc = findTool(serviceTools, "tailscale_list_services").description;
       assert.doesNotMatch(desc, /no API endpoint to create/);
-      assert.match(desc, /create-or-update/);
+      const create = findTool(serviceTools, "tailscale_create_service").description;
+      assert.match(create, /create-or-update/);
     });
   });
 });

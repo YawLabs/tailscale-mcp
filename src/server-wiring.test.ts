@@ -1116,7 +1116,12 @@ describe("the write surface each TAILSCALE_WRITE_GROUPS grant hands over", () =>
           "tailscale_delete_posture_integration",
           "tailscale_update_posture_integration",
         ],
-        services: ["tailscale_delete_service", "tailscale_set_service_device_approval", "tailscale_update_service"],
+        services: [
+          "tailscale_create_service",
+          "tailscale_delete_service",
+          "tailscale_set_service_device_approval",
+          "tailscale_update_service",
+        ],
         tailnet: [
           "tailscale_resend_contact_verification",
           "tailscale_set_contacts",

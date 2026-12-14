@@ -28,6 +28,33 @@ function isValidPingTarget(s: string): boolean {
   return labels.every((label) => label.length >= 1 && label.length <= 63 && HOSTNAME_LABEL.test(label));
 }
 
+// `tailscale ip` also takes a service name, which is spelled `svc:<name>` --
+// the colon is exactly what isValidPingTarget rejects (it keeps a ping target
+// from being read as a flag), so service names get their own shape check here.
+// The part after `svc:` follows the same hostname rules as any other target.
+function isValidIpTarget(s: string): boolean {
+  if (s.startsWith("svc:")) return isValidPingTarget(s.slice(4));
+  return isValidPingTarget(s);
+}
+
+/**
+ * The extra advice tailscale_local_status appends to a failed run. Exported so
+ * the queue-wait case (which otherwise costs a 31s wait to reach through the
+ * handler) can be pinned directly.
+ */
+export function localStatusHint(result: { ok: boolean; kind?: string; error?: string }): string | null {
+  if (result.ok) return null;
+  if (result.kind === "output-limit") return " Retry with peers:false or activeOnly:true.";
+  if (result.kind === "timeout") {
+    // A timeout waiting for a concurrency slot is NOT a slow status call -- it
+    // means four other spawns are still running -- so the peer-map advice does
+    // not apply and is left off that case.
+    if (/for a local-CLI concurrency slot/.test(result.error ?? "")) return null;
+    return ". On a large tailnet this is usually the peer map -- retry with peers:false.";
+  }
+  return null;
+}
+
 export const localCliTools = [
   {
     name: "tailscale_local_status",
@@ -68,22 +95,11 @@ export const localCliTools = [
       const result = await runTailscaleCli(args, { parseJson: true });
       // The runner's overflow message ends "narrow the query if the command
       // supports it". This one supports it, so name the inputs that do it
-      // rather than leaving the caller to go find them.
-      if (!result.ok && result.kind === "output-limit") {
-        return { ...result, error: `${result.error} Retry with peers:false or activeOnly:true.` };
-      }
-      // A timeout gets the peers-only half. `--peers=false` swaps in the
-      // peerless status call before any peer is serialized, so it cuts the work
-      // as well as the output; `--active` filters peers that are already in
-      // hand, so it cannot make a slow call finish. Naming both here would be
-      // advice that half cannot help.
-      if (!result.ok && result.kind === "timeout") {
-        return {
-          ...result,
-          error: `${result.error}. On a large tailnet this is usually the peer map -- retry with peers:false.`,
-        };
-      }
-      return result;
+      // rather than leaving the caller to go find them. The timeout hint names
+      // only peers:false because `--active` filters peers already in hand and
+      // cannot make a slow call finish.
+      const hint = localStatusHint(result);
+      return hint ? { ...result, error: `${result.error}${hint}` } : result;
     },
   },
   {
@@ -186,5 +202,158 @@ export const localCliTools = [
     },
     inputSchema: z.object({}),
     handler: async () => runTailscaleCli(["service", "list"]),
+  },
+  {
+    name: "tailscale_local_whois",
+    description:
+      "Identify the machine and user behind a Tailscale IP address (v4 or v6), as this node sees them. `tailscale whois --json <ip>`. Returns the parsed JSON.",
+    annotations: {
+      title: "Tailscale whois (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({
+      ip: z
+        .string()
+        .trim()
+        .refine((v) => net.isIP(v) !== 0, "Must be an IPv4 or IPv6 address")
+        .describe("The Tailscale IP address to identify (e.g. '100.64.0.1')"),
+    }),
+    handler: async (input: { ip: string }) => {
+      if (net.isIP(input.ip) === 0) {
+        throw new Error(`Invalid IP address ${JSON.stringify(input.ip)}: must be an IPv4 or IPv6 address.`);
+      }
+      return runTailscaleCli(["whois", "--json", input.ip], { parseJson: true });
+    },
+  },
+  {
+    name: "tailscale_local_ip",
+    description:
+      "List this node's Tailscale IP addresses, or resolve a peer or service hostname to its addresses, via `tailscale ip`. Returns the CLI's text output (one address per line).",
+    annotations: {
+      title: "Tailscale ip (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({
+      target: z
+        .string()
+        .optional()
+        .refine(
+          (v) => v === undefined || isValidIpTarget(v),
+          "Must be a hostname, MagicDNS name, IP, or svc:<name> service name",
+        )
+        .describe(
+          "Optional peer or service hostname (or svc:<name> service name) to resolve; omit for this node's own addresses",
+        ),
+      family: z.enum(["4", "6"]).optional().describe("Restrict to IPv4 ('4') or IPv6 ('6') addresses"),
+    }),
+    handler: async (input: { target?: string; family?: "4" | "6" }) => {
+      const args = ["ip"];
+      if (input.family === "4") args.push("-4");
+      if (input.family === "6") args.push("-6");
+      if (input.target !== undefined) {
+        if (!isValidIpTarget(input.target)) {
+          throw new Error(
+            `Invalid target ${JSON.stringify(input.target)}: ${PING_TARGET_RULE}, or svc:<name> for a service.`,
+          );
+        }
+        args.push(input.target);
+      }
+      return runTailscaleCli(args);
+    },
+  },
+  {
+    name: "tailscale_dns_status",
+    description:
+      "Report how DNS is resolving on this machine: whether MagicDNS is in use, the tailnet's MagicDNS suffix, split-DNS routes, and the OS resolver configuration. Equivalent to `tailscale dns status --json`.",
+    annotations: {
+      title: "Tailscale dns status (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({}),
+    handler: async () => runTailscaleCli(["dns", "status", "--json"], { parseJson: true }),
+  },
+  {
+    name: "tailscale_dns_query",
+    description:
+      "Resolve a DNS name through Tailscale's local resolver (`tailscale dns query --json <name> [type]`). Reports the answer, query type, and response code.",
+    annotations: {
+      title: "Tailscale dns query (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({
+      name: z
+        .string()
+        .trim()
+        .min(1)
+        .refine((v) => isValidPingTarget(v), "Must be a DNS name")
+        .describe("The DNS name to query (e.g. 'my-laptop' or 'example.com')"),
+      // The CLI's own accepted set: CAA and ANY are rejected with
+      // "unknown DNS message type" (probed against 1.104.6), so they are not
+      // offered here.
+      type: z
+        .enum(["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "SOA"])
+        .optional()
+        .describe("DNS record type (default A)"),
+    }),
+    handler: async (input: { name: string; type?: string }) => {
+      if (!isValidPingTarget(input.name)) {
+        throw new Error(`Invalid DNS name ${JSON.stringify(input.name)}: ${PING_TARGET_RULE}.`);
+      }
+      const args = ["dns", "query", "--json", input.name];
+      if (input.type !== undefined) args.push(input.type);
+      return runTailscaleCli(args, { parseJson: true });
+    },
+  },
+  {
+    name: "tailscale_lock_status",
+    description:
+      "Report whether Tailnet Lock is enabled for this node's tailnet and this node's tailnet-lock public key (`tailscale lock status --json`). Reads only: this does not change lock state.",
+    annotations: {
+      title: "Tailscale lock status (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({}),
+    handler: async () => runTailscaleCli(["lock", "status", "--json"], { parseJson: true }),
+  },
+  {
+    name: "tailscale_lock_log",
+    description:
+      "List recent tailnet-lock changes this node knows about (`tailscale lock log --json [--limit N]`), newest first. Reads only. On a node whose tailnet has Tailnet Lock disabled the CLI exits non-zero with 'Tailnet Lock is not enabled', which is surfaced verbatim.",
+    annotations: {
+      title: "Tailscale lock log (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({
+      limit: z
+        .number()
+        .int()
+        .positive()
+        .max(500)
+        .optional()
+        .describe("Maximum number of updates to list (default 50 per the CLI)"),
+    }),
+    handler: async (input: { limit?: number }) => {
+      const args = ["lock", "log", "--json"];
+      if (input.limit !== undefined) args.push("--limit", String(input.limit));
+      return runTailscaleCli(args, { parseJson: true });
+    },
   },
 ] as const;
