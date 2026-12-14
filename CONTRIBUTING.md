@@ -352,7 +352,7 @@ Open an issue on GitHub. Include:
 
 ## Dependency Notes
 
-The `overrides` block in `package.json` raises the floor of five *transitive* dependencies to patched versions: `hono`, `@hono/node-server`, `fast-uri`, `ip-address` and `qs`. None is a direct dependency of this project; all arrive through `@modelcontextprotocol/sdk` and its dependency tree. Each override exists to clear a Dependabot alert or `npm audit` advisory without forking the SDK, and the `### Security` entries in [CHANGELOG.md](CHANGELOG.md) name the advisory behind each floor and when it moved. An override can go once the package that pulls it in requires the patched version on its own: check with `npm ls <name>` and `npm audit` after removing it, rather than from the ranges quoted here, which go stale.
+The `overrides` block in `package.json` raises the floor of six *transitive* dependencies to patched versions: `hono`, `@hono/node-server`, `fast-uri`, `ip-address`, `qs` and `cross-spawn`. None is a direct dependency of this project; all arrive through `@modelcontextprotocol/sdk` and its dependency tree. Each override exists to clear a Dependabot alert or `npm audit` advisory without forking the SDK, and the `### Security` entries in [CHANGELOG.md](CHANGELOG.md) name the advisory behind each floor and when it moved. An override can go once the package that pulls it in requires the patched version on its own: check with `npm ls <name>` and `npm audit` after removing it, rather than from the ranges quoted here, which go stale.
 
 ## Releasing
 
