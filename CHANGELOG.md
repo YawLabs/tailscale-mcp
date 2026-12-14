@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] -- 2026-12-14
+
 ### Added
 - `tailscale_create_service` creates a Tailscale Service (`PUT /vip-services/{name}`). The existing service tools now use the `/vip-services` path the Go client and Terraform provider use, and ports are `"tcp:<port>"` strings (tcp only) instead of `{protocol, port}` objects; `tailscale_update_service` accepts `comment` and drops the phantom `autoApproveHosts` field.
 - `tailscale_set_log_stream_config` accepts `destinationType: "gcs"` (Google Cloud Storage: `gcsBucket`, `gcsCredentials`, optional `gcsKeyPrefix` / `gcsScopes`).
