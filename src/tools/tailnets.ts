@@ -70,7 +70,8 @@ export const tailnetsTools = [
     annotations: {
       title: "Create organization tailnet",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Returns a freshly-minted OAuth client secret that cannot be retrieved again.
+      destructiveHint: true,
       // No idempotency key. The spec's `alreadyExists` field hints that a
       // duplicate displayName may return the existing tailnet, but the same
       // spec documents a 400 for that case and neither is observed --

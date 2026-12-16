@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiGet, apiPatch, apiPost, encPath, getTailnet } from "../api.js";
+import { apiGet, apiPatch, apiPost, encPath, tailnetSegment } from "../api.js";
 
 /** TailnetSettings.routeSelection in Tailscale's published API spec. */
 export const ROUTE_SELECTIONS = [
@@ -22,7 +22,7 @@ export const tailnetTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/settings`);
+      return apiGet(`/tailnet/${tailnetSegment()}/settings`);
     },
   },
   {
@@ -32,7 +32,9 @@ export const tailnetTools = [
     annotations: {
       title: "Update tailnet settings",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Can switch off httpsEnabled / networkFlowLoggingOn, shrink the admin session
+      // timeout, and change who may join external tailnets.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },
@@ -114,7 +116,7 @@ export const tailnetTools = [
       if (Object.keys(body).length === 0) {
         throw new Error("No fields to update. Provide at least one setting to change.");
       }
-      return apiPatch(`/tailnet/${getTailnet()}/settings`, body);
+      return apiPatch(`/tailnet/${tailnetSegment()}/settings`, body);
     },
   },
   {
@@ -129,7 +131,7 @@ export const tailnetTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/contacts`);
+      return apiGet(`/tailnet/${tailnetSegment()}/contacts`);
     },
   },
   {
@@ -139,7 +141,8 @@ export const tailnetTools = [
     annotations: {
       title: "Set contacts",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Can replace the security contact that breach notices go to.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },
@@ -161,7 +164,7 @@ export const tailnetTools = [
       const results = await Promise.all(
         types.map(async (contactType) => {
           const res = await apiPatch(
-            `/tailnet/${getTailnet()}/contacts/${encPath(contactType)}`,
+            `/tailnet/${tailnetSegment()}/contacts/${encPath(contactType)}`,
             input[contactType] as { email: string },
           );
           return { contactType, res };
@@ -210,7 +213,7 @@ export const tailnetTools = [
       contactType: z.enum(["account", "support", "security"]).describe("The contact type to resend verification for"),
     }),
     handler: async (input: { contactType: "account" | "support" | "security" }) => {
-      return apiPost(`/tailnet/${getTailnet()}/contacts/${encPath(input.contactType)}/resend-verification-email`);
+      return apiPost(`/tailnet/${tailnetSegment()}/contacts/${encPath(input.contactType)}/resend-verification-email`);
     },
   },
 ] as const;

@@ -1,6 +1,7 @@
 /**
  * Shared harness for the tests that call tool handlers directly
- * (handlers.test.ts, fullpass-tools-a.test.ts, fullpass-tools-b.test.ts).
+ * (handlers.test.ts, fullpass-tools-a.test.ts, fullpass-tools-b.test.ts,
+ * tools/tailnets.test.ts, and api.test.ts for AMBIENT_ENV).
  *
  * Each of those files used to carry its own copy of the env/fetch hooks and of
  * findTool, and the copies had drifted: three different AnyTool shapes, and the
@@ -8,6 +9,7 @@
  * no `.test.` in the name, so the `npm test` glob over dist does not pick it
  * up. Not published either: package.json `files` ships dist/index.js only.
  */
+import assert from "node:assert/strict";
 import { afterEach, beforeEach } from "node:test";
 
 export function mockFetchResponse(status: number, body: unknown, headers?: Record<string, string>) {
@@ -35,7 +37,9 @@ export type AnyTool = {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
-  inputSchema: { safeParse: (v: unknown) => { success: boolean; data?: Record<string, unknown> } };
+  inputSchema: {
+    safeParse: (v: unknown) => { success: boolean; data?: Record<string, unknown>; error?: unknown };
+  };
   handler: (input?: unknown) => Promise<unknown>;
 };
 
@@ -43,6 +47,43 @@ export function findTool(tools: ReadonlyArray<{ name: string }>, name: string): 
   const tool = tools.find((t) => t.name === name);
   if (!tool) throw new Error(`Tool not found: ${name}`);
   return tool as unknown as AnyTool;
+}
+
+/** Result shape of callTool: the MCP response's text plus its parsed JSON when it is JSON. */
+export type CallToolResult = {
+  isError: boolean;
+  text: string;
+  json: unknown;
+};
+
+/**
+ * Invoke a tool through the SAME seam the server registers: parse the input
+ * with the tool's own schema, then run the handler through wrapToolHandler.
+ *
+ * Calling `.handler` directly (what most tests here still do) skips both steps,
+ * so a schema that rejects a valid input, or an envelope wrapToolHandler would
+ * render differently, never shows up. This helper is the shared way to exercise
+ * the shipped path; existing tests have not been migrated onto it.
+ */
+export async function callTool(tool: AnyTool, input?: unknown): Promise<CallToolResult> {
+  // Imported lazily: server-wiring pulls in zod and every tool module, which
+  // api.test.ts must not load at file scope before its beforeEach clears the
+  // ambient env.
+  const { wrapToolHandler } = await import("./server-wiring.js");
+  const parsed = tool.inputSchema.safeParse(input ?? {});
+  assert.ok(
+    parsed.success,
+    `${tool.name}: input failed schema validation: ${JSON.stringify(parsed.error ?? "(no error detail)")}`,
+  );
+  const res = await wrapToolHandler(tool)(parsed.data ?? {});
+  const text = res.content[0]?.text ?? "";
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = undefined;
+  }
+  return { isError: res.isError === true, text, json };
 }
 
 /**

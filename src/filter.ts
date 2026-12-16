@@ -9,6 +9,9 @@
  *                                                    other loaded group is served read-only.
  *                                                    Unset = no write gate (today's behaviour).
  * - Filters combine as intersection.
+ * - An unresolvable load filter (unknown TAILSCALE_PROFILE, or a TAILSCALE_TOOLS
+ *   listing only unknown groups) still loads READ tools per the fallback rules,
+ *   but withholds every WRITE until the knob is corrected.
  * - No env vars                                    → all tools. Backward compatible.
  */
 
@@ -61,12 +64,25 @@ export interface FilterResult<T> {
   // than yielding a zero-tool server. Lets the banner / startup warning report
   // the fallback. `unknownGroups` still names the offending entries.
   toolsAllUnknown?: boolean;
+  // True iff the load filter knob was set but could not be resolved: an unknown
+  // TAILSCALE_PROFILE, or a TAILSCALE_TOOLS naming only unknown groups. Reads load
+  // per the fallback rules and the reporting fields above stay populated, but every
+  // WRITE is withheld (fail-closed, the same effect as an empty write grant) so a
+  // typo in the knob an operator set to restrict the server cannot silently open
+  // the admin surface. Absent when the load filter resolved (or was never set).
+  loadFilterUnresolved?: true;
+  // Which load filter actually applied, resolved HERE rather than re-derived by
+  // callers (tools/meta.ts used to re-implement the rules from raw env). "tools"
+  // when TAILSCALE_TOOLS actually filtered, "profile" when a substantive profile
+  // preset applied, null when nothing filtered. Always present.
+  appliedLoadFilter: "tools" | "profile" | null;
   // The write grant that ACTUALLY applied, after dropping unregistered names and
-  // intersecting with the loaded set. An empty array means "configured, granted
-  // nothing" (every write withheld); ABSENT means the knob was never set, which is
-  // the no-gate default. Those two states render differently in the banner and must
-  // not be conflated -- `write=none` is a deliberate lockdown, no `write=` segment
-  // at all is today's unrestricted behaviour.
+  // intersecting with the loaded set. An empty array means the effective scope is
+  // empty (every write withheld) -- either the grant was configured and granted
+  // nothing, or the load filter did not resolve and forced the scope empty; ABSENT
+  // means the knob was never set and no gate applied. Those two states render
+  // differently in the banner and must not be conflated -- `write=none` is a
+  // lockdown, no `write=` segment at all is today's unrestricted behaviour.
   writeGroups?: string[];
   // Names in TAILSCALE_WRITE_GROUPS that are not registered groups -- a typo.
   // Operator-fixable, and reported separately from `writeGroupsNotLoaded` because the
@@ -188,6 +204,16 @@ export function filterTools<T extends Annotated>(
 
   const readonly = parseReadonlyFlag(options.readonly);
 
+  // Fail-closed on an unresolvable LOAD filter. An unknown TAILSCALE_PROFILE or an
+  // all-unknown TAILSCALE_TOOLS falls back to loading reads (documented above), but
+  // a typo in the knob an operator set to RESTRICT the server must not silently open
+  // the admin surface. `unknownProfile` is tested for truthiness on purpose: a
+  // whitespace-only TAILSCALE_PROFILE trims to "" and reads as "not set", not a typo.
+  // A typo'd PROFILE overridden by a VALID TAILSCALE_TOOLS is NOT unresolved: the
+  // profile never filtered anything (README: TOOLS overrides PROFILE), so the load
+  // filter that applied resolved cleanly and writes stay gated only by the other knobs.
+  const loadFilterUnresolved = (Boolean(unknownProfile) && !effectiveExplicitTools) || explicitToolsAllUnknown;
+
   // Write scope. NOTE the deliberate inversion of the all-unknown fallback that
   // TAILSCALE_TOOLS gets above: a typo'd LOAD filter falls back to loading more, whose
   // worst case is a chatty server, while a typo'd WRITE grant that fell back the same
@@ -200,7 +226,12 @@ export function filterTools<T extends Annotated>(
   const requestedWriteGroups = parseGroupList(options.writeGroups);
   const unknownWriteGroups = requestedWriteGroups ? requestedWriteGroups.filter((g) => !validNames.has(g)) : [];
   // null = knob unset = no gate. A Set (possibly empty) = configured.
-  const writeScope = requestedWriteGroups ? new Set(requestedWriteGroups.filter((g) => validNames.has(g))) : null;
+  const configuredWriteScope = requestedWriteGroups
+    ? new Set(requestedWriteGroups.filter((g) => validNames.has(g)))
+    : null;
+  // The unresolved load filter forces an EMPTY effective write scope (fail-closed),
+  // whatever TAILSCALE_WRITE_GROUPS says.
+  const writeScope = loadFilterUnresolved ? new Set<string>() : configuredWriteScope;
 
   const out: T[] = [];
   for (const [name, tools] of Object.entries(groups)) {
@@ -217,7 +248,17 @@ export function filterTools<T extends Annotated>(
     }
   }
 
-  const result: FilterResult<T> = { tools: out, unknownGroups };
+  // Which load filter actually applied, resolved from the EFFECTIVE filter rather
+  // than re-derived from raw env by callers. An all-unknown TAILSCALE_TOOLS was
+  // ignored, so a profile (if any) is what applied; `full` and an unknown profile
+  // filter nothing.
+  const appliedLoadFilter: FilterResult<T>["appliedLoadFilter"] = effectiveExplicitTools
+    ? "tools"
+    : profileGroups
+      ? "profile"
+      : null;
+
+  const result: FilterResult<T> = { tools: out, unknownGroups, appliedLoadFilter };
   if (unknownProfileGroups.length > 0) result.unknownProfileGroups = unknownProfileGroups;
   if (unknownProfile) result.unknownProfile = unknownProfile;
   // Report against the EFFECTIVE filter: when an all-unknown TAILSCALE_TOOLS was
@@ -227,22 +268,36 @@ export function filterTools<T extends Annotated>(
   if (effectiveExplicitTools) result.explicitTools = effectiveExplicitTools;
   if (profileWouldFilter) result.profileWouldFilter = true;
   if (explicitToolsAllUnknown) result.toolsAllUnknown = true;
+  if (loadFilterUnresolved) result.loadFilterUnresolved = true;
   // Write-gate provenance is resolved HERE and returned, never re-derived by the
   // banner. filter.ts already carries one bug of that shape in its history -- the
   // unknownGroups / unknownProfileGroups split above exists because a warning blamed
   // TAILSCALE_TOOLS for a name the operator had never typed. One resolver, one truth.
-  if (writeScope) {
-    const loaded = [...writeScope].filter((g) => !enabledGroups || enabledGroups.has(g));
+  if (loadFilterUnresolved) {
+    // Unresolved load filter -> effective write scope is empty. Render it as
+    // configured-and-empty (`writeGroups: []`, i.e. `write=none`) whether or not
+    // TAILSCALE_WRITE_GROUPS was set, so the banner cannot claim an unrestricted
+    // surface. No writeGroupsNotLoaded blame: the unresolved load filter is the cause
+    // of the empty scope and the startup warning names it. Under TAILSCALE_READONLY a
+    // configured grant WAS voided by readonly, and the banner must say so
+    // (`readonly (TAILSCALE_WRITE_GROUPS ignored)`) -- an all-typo grant still earns
+    // no blame, same rule as the resolved branch below.
+    result.writeGroups = [];
+    if (readonly && configuredWriteScope && configuredWriteScope.size > 0) {
+      result.writeGroupsOverriddenByReadonly = true;
+    }
+  } else if (configuredWriteScope) {
+    const loaded = [...configuredWriteScope].filter((g) => !enabledGroups || enabledGroups.has(g));
     result.writeGroups = readonly ? [] : loaded.sort();
     // Only flag the override when a grant was actually overridden: READONLY=1 with an
     // all-typo grant already yields nothing, and blaming readonly there would point the
     // operator at the wrong knob.
-    const overridden = readonly && writeScope.size > 0;
+    const overridden = readonly && configuredWriteScope.size > 0;
     if (overridden) result.writeGroupsOverriddenByReadonly = true;
     // Exactly ONE cause is reported. Under readonly the grant was void before the load
     // filter could matter, so also saying "you named an unloaded group" would hand the
     // operator two fixes for a config where neither name is the operative problem.
-    const notLoaded = overridden ? [] : [...writeScope].filter((g) => enabledGroups && !enabledGroups.has(g));
+    const notLoaded = overridden ? [] : [...configuredWriteScope].filter((g) => enabledGroups && !enabledGroups.has(g));
     if (notLoaded.length > 0) result.writeGroupsNotLoaded = notLoaded.sort();
   }
   if (unknownWriteGroups.length > 0) result.unknownWriteGroups = unknownWriteGroups;

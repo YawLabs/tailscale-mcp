@@ -162,10 +162,10 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 // By name, for the same reason READ_ONLY_TOOLS is: the verb does not predict
 // the value. delete_* is destructive, but so are deauthorize_device,
 // expire_device, suspend_user, set_devices_authorized (which deauthorizes in
-// bulk) and the replace-the-whole-collection setters, while create_* and the
-// scalar and merge updates are not. Absence from this set means
-// destructiveHint:false, and a newly added tool cannot slip in unnoticed
-// regardless -- EXPECTED_MODULE_COUNTS already forces a count bump.
+// bulk) and the replace-the-whole-collection setters, while the scalar and
+// merge updates are not. Absence from this set means destructiveHint:false,
+// and a newly added tool cannot slip in unnoticed regardless --
+// EXPECTED_MODULE_COUNTS already forces a count bump.
 //
 // The line the set draws: can this call wipe configuration the caller never
 // named? update_acl POSTs a whole new policy file over the existing one, and
@@ -177,20 +177,29 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 // a merge, and set_device_posture_attribute writes one named key.
 //
 // A static hint has to hold for every accepted input, so a tool that deletes
-// on SOME inputs is destructive: set_devices_authorized (authorized:false) and
+// on SOME inputs is destructive: set_devices_authorized (authorized:false),
 // batch_update_posture_attributes (a null config deletes that attribute, on
-// every device named -- the bulk form of delete_device_posture_attribute).
-// update_service PUTs a sparse body whose replace semantics are still open
-// upstream (finding C3); it is treated as an overwrite until that probe says an
-// omitted field is preserved. update_key (finding C5) stays out for now.
+// every device named -- the bulk form of delete_device_posture_attribute) and
+// set_service_device_approval (approved:false takes the service offline for
+// that device; reversible via approved:true, so it is destructive but NOT
+// force-approved).
+//
+// A second class is destructive in the credential/privilege sense rather than
+// the wipe sense: create_key / create_oauth_app / create_org_tailnet /
+// create_webhook return a secret that is never returned again, update_key can
+// widen an OAuth client's scopes or tags, update_user_role accepts role
+// "owner", update_tailnet_settings can switch off HTTPS certificates or flow
+// logging and shrink the admin session timeout, and set_contacts can replace
+// the security contact that breach notices go to. Each grants privilege or a
+// credential that outlives the call.
+//
+// update_service PUTs a read-merged whole (GET first, then PUT current fields
+// overlaid with the caller's), so omitted fields are kept; it is still
+// destructive because the supplied fields overwrite the service's current
+// config through a replace-all endpoint.
+//
 // set_log_stream_config overwrites the destination and its credentials, and
 // rotate_webhook_secret irreversibly invalidates the old secret, so both are in.
-//
-// tailscale_set_contacts (tailnet.ts) reads like a replace-all and is not one:
-// it filters to the contact types the caller actually supplied and PATCHes each
-// with a required z.email(), so an omitted type is left alone and there is no
-// empty-collection path that clears anything. It belongs on the scalar-swap side
-// of the line with set_device_ip and rename_device, which is why it is absent.
 const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   // devices
   "tailscale_deauthorize_device",
@@ -209,14 +218,23 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_set_split_dns",
   "tailscale_set_dns_configuration",
   // keys
+  "tailscale_create_key",
+  "tailscale_create_oauth_app",
   "tailscale_delete_key",
   "tailscale_delete_oauth_app",
+  "tailscale_update_key",
   // users
   "tailscale_suspend_user",
   "tailscale_delete_user",
+  "tailscale_update_user_role",
+  // tailnet
+  "tailscale_set_contacts",
+  "tailscale_update_tailnet_settings",
   // org-tailnets
+  "tailscale_create_org_tailnet",
   "tailscale_delete_tailnet",
   // webhooks
+  "tailscale_create_webhook",
   "tailscale_delete_webhook",
   "tailscale_rotate_webhook_secret",
   // posture
@@ -227,6 +245,7 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   // services
   "tailscale_create_service",
   "tailscale_delete_service",
+  "tailscale_set_service_device_approval",
   "tailscale_update_service",
   // log-streaming
   "tailscale_delete_log_stream_config",

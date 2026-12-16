@@ -636,6 +636,8 @@ describe("README test-count claims", () => {
         "the doc was reworded, update this test",
     );
     assert.equal(new Set(claims).size, 1, `README test counts disagree: ${claims.join(", ")}`);
+    // Floor check so the shared claim cannot quietly drop to a tiny number; 1500 is a conservative floor below the measured suite size (2300+ today).
+    assert.ok(Number(claims[0]) >= 1500, `README test count ${claims[0]}+ is implausibly low (must be >= 1500)`);
   });
 });
 

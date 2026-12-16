@@ -4,7 +4,9 @@
  */
 
 import { readFileSync } from "node:fs";
-import { apiGet, apiPost, formatApiErrorData, getTailnet } from "./api.js";
+import { apiGet, apiPost, formatApiErrorData, tailnetSegment } from "./api.js";
+import { envFlagOn } from "./env-flag.js";
+import { filterTools, parseGroupList } from "./filter.js";
 
 /**
  * What a 2xx body from POST /acl/validate means.
@@ -136,7 +138,7 @@ function readPolicyFile(filePath: string): string {
 
 /** POST the policy to /acl/validate; throws CliFailure (exit 1) on failure. */
 async function validatePolicy(policy: string): Promise<void> {
-  const validateRes = await apiPost(`/tailnet/${getTailnet()}/acl/validate`, undefined, {
+  const validateRes = await apiPost(`/tailnet/${tailnetSegment()}/acl/validate`, undefined, {
     rawBody: policy,
     contentType: "application/hujson",
     acceptRaw: true,
@@ -166,6 +168,49 @@ export async function validateAcl(filePath: string): Promise<void> {
 }
 
 export async function deployAcl(filePath: string): Promise<void> {
+  // This path bypasses index.ts's server-side registration, so it checks the
+  // same TAILSCALE_READONLY / TAILSCALE_WRITE_GROUPS / load-filter knobs the
+  // filtered server would: a deploy is an ACL write, refused unless the ACL
+  // group is granted and registered.
+  if (envFlagOn(process.env.TAILSCALE_READONLY)) {
+    console.error("Refusing to deploy: TAILSCALE_READONLY is set. validate-acl still works.");
+    throw new CliFailure();
+  }
+  const writeGroups = parseGroupList(process.env.TAILSCALE_WRITE_GROUPS);
+  if (writeGroups && !writeGroups.includes("acl")) {
+    console.error(
+      `Refusing to deploy: TAILSCALE_WRITE_GROUPS=${JSON.stringify(writeGroups.join(","))} does not include "acl". validate-acl still works.`,
+    );
+    throw new CliFailure();
+  }
+  // Resolve the load filter with filterTools' own logic over a one-group registry
+  // standing in for the acl group, so the gate cannot drift from the server side:
+  // the ACL write tool is missing when TAILSCALE_PROFILE / TAILSCALE_TOOLS exclude
+  // acl or when the load knob is unresolved (filterTools withholds every write).
+  const loadFilter = filterTools(
+    { acl: [{ name: "tailscale_update_acl", annotations: { readOnlyHint: false } }] },
+    {
+      tools: process.env.TAILSCALE_TOOLS,
+      readonly: undefined,
+      profile: process.env.TAILSCALE_PROFILE,
+      writeGroups: undefined,
+    },
+  );
+  if (!loadFilter.tools.some((t) => t.name === "tailscale_update_acl")) {
+    // Name the load knob(s) actually responsible: a typo'd PROFILE (when no
+    // valid TOOLS overrode it), an all-unknown TOOLS, or whichever filter applied
+    // and excluded acl. Same precedence filterTools uses.
+    const causes: string[] = [];
+    if (loadFilter.appliedLoadFilter === "tools") causes.push("TAILSCALE_TOOLS");
+    else if (loadFilter.appliedLoadFilter === "profile") causes.push("TAILSCALE_PROFILE");
+    if (loadFilter.toolsAllUnknown) causes.push("TAILSCALE_TOOLS");
+    if (loadFilter.unknownProfile && loadFilter.appliedLoadFilter !== "tools") causes.push("TAILSCALE_PROFILE");
+    const named = [...new Set(causes)].join(" and ") || "TAILSCALE_PROFILE/TAILSCALE_TOOLS";
+    console.error(
+      `Refusing to deploy: ${named} does not load the "acl" group or did not resolve. validate-acl still works.`,
+    );
+    throw new CliFailure();
+  }
   const policy = readPolicyFile(filePath);
 
   // Validate first, then fetch the ETag. The order is load-bearing twice over:
@@ -176,7 +221,7 @@ export async function deployAcl(filePath: string): Promise<void> {
   await validatePolicy(policy);
 
   // Fetch current ETag
-  const getRes = await apiGet(`/tailnet/${getTailnet()}/acl`, { acceptRaw: true, accept: "application/hujson" });
+  const getRes = await apiGet(`/tailnet/${tailnetSegment()}/acl`, { acceptRaw: true, accept: "application/hujson" });
   if (!getRes.ok || !getRes.etag) {
     console.error(
       `Failed to get current ACL: ${getRes.ok ? "no ETag returned" : getRes.error || `HTTP ${getRes.status}`}`,
@@ -185,7 +230,7 @@ export async function deployAcl(filePath: string): Promise<void> {
   }
 
   // Deploy with ETag
-  const deployRes = await apiPost(`/tailnet/${getTailnet()}/acl`, undefined, {
+  const deployRes = await apiPost(`/tailnet/${tailnetSegment()}/acl`, undefined, {
     rawBody: policy,
     contentType: "application/hujson",
     ifMatch: getRes.etag,

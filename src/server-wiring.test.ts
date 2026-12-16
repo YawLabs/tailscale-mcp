@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { filterTools, PROFILES } from "./filter.js";
+import { currentRequestSignal } from "./request-context.js";
 import {
   buildToolGroups,
   buildToolMeta,
@@ -98,22 +99,64 @@ describe("server-wiring", () => {
       assert.equal(result.content[0].text, "Error: Unknown error");
     });
 
-    it("!ok response with an EMPTY error string -> 'Error: Unknown error'", async () => {
+    it("!ok response with an EMPTY error string and no status -> 'Error: Unknown error'", async () => {
       // The case above ({ok: false} with no `error` key at all) is defensive:
       // ToolLike.handler returns Promise<unknown>, so nothing in the type system
       // stops a tool from omitting it. THIS is the shape apiGet actually
       // produces on an empty-body failure -- extractErrorMessage("") returns the
-      // body verbatim, so `error` is "" rather than undefined. Only the `||` in
-      // wrapToolHandler catches it; swapping to `??` would ship a bare
-      // "Error: " with every other test still green, and would diverge from the
-      // resource fallbacks below, which use `||` for this same reason.
-      // Note the floor differs by surface: wrapToolHandler has no status in its
-      // response shape, so "Unknown error" is the best it can do, while the
-      // resources fall back to `HTTP <status>`.
+      // body verbatim, so `error` is "" rather than undefined. The `||` in
+      // wrapToolHandler keeps it from shipping a bare "Error: "; swapping to `??`
+      // would, with every other test still green.
+      //
+      // The floor now matches the resources: with a numeric `status` the message
+      // is `HTTP <status>`, and only a response with no status at all (the shape
+      // below) still says "Unknown error".
       const fakeTool = { handler: async () => ({ ok: false, error: "" }) };
       const result = (await wrapToolHandler(fakeTool)({})) as WrapResult;
       assert.equal(result.isError, true);
       assert.equal(result.content[0].text, "Error: Unknown error");
+    });
+
+    it("!ok response with an EMPTY error string and a status -> 'Error: HTTP <status>'", async () => {
+      const fakeTool = { handler: async () => ({ ok: false, error: "", status: 502 }) };
+      const result = (await wrapToolHandler(fakeTool)({})) as WrapResult;
+      assert.equal(result.isError, true);
+      assert.equal(result.content[0].text, "Error: HTTP 502");
+    });
+
+    it("!ok response with a missing error key and status 0 -> 'Error: HTTP 0'", async () => {
+      // apiGet reports status 0 for a transport failure. 0 is falsy but not a
+      // missing status, so the `typeof === "number"` check must keep it.
+      const fakeTool = { handler: async () => ({ ok: false, status: 0 }) };
+      const result = (await wrapToolHandler(fakeTool)({})) as WrapResult;
+      assert.equal(result.isError, true);
+      assert.equal(result.content[0].text, "Error: HTTP 0");
+    });
+
+    it("!ok response with both an error and a status -> the error wins", async () => {
+      const fakeTool = { handler: async () => ({ ok: false, error: "boom", status: 500 }) };
+      const result = (await wrapToolHandler(fakeTool)({})) as WrapResult;
+      assert.equal(result.isError, true);
+      assert.equal(result.content[0].text, "Error: boom");
+    });
+
+    it("threads the MCP cancel signal from extra.signal into the request context", async () => {
+      // The SDK passes the client's cancel signal as the callback's second arg;
+      // wrapToolHandler must put it in AsyncLocalStorage so apiRequest and the
+      // local CLI runner can see it. A handler that ignores extra would leave
+      // currentRequestSignal() undefined and a cancelled call would keep retrying.
+      const controller = new AbortController();
+      let seen: AbortSignal | undefined;
+      const fakeTool = {
+        handler: async () => {
+          seen = currentRequestSignal();
+          return { ok: true, data: { x: 1 } };
+        },
+      };
+      await wrapToolHandler(fakeTool)({}, { signal: controller.signal });
+      assert.equal(seen, controller.signal);
+      // Outside the wrapper there is no ambient signal.
+      assert.equal(currentRequestSignal(), undefined);
     });
 
     // The non-envelope arm: only a real boolean `ok` makes a return value an
@@ -355,141 +398,41 @@ describe("server-wiring", () => {
   });
 
   describe("tailnetDnsResource", () => {
-    it("all four sub-fetches ok -> all keys present, no errors", async () => {
+    it("one GET to /dns/configuration, body passed through unchanged", async () => {
+      const urls: string[] = [];
+      const config = {
+        nameservers: [{ address: "1.1.1.1" }],
+        searchPaths: ["example.com"],
+        splitDNS: { "internal.example": [{ address: "10.0.0.1" }] },
+        preferences: { magicDNS: true },
+      };
       globalThis.fetch = async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/dns/nameservers")) return mockFetchResponse(200, { dns: ["1.1.1.1"] });
-        if (url.includes("/dns/searchpaths")) return mockFetchResponse(200, { searchPaths: ["example.com"] });
-        if (url.includes("/dns/split-dns")) return mockFetchResponse(200, { "internal.example": ["10.0.0.1"] });
-        if (url.includes("/dns/preferences")) return mockFetchResponse(200, { magicDNS: true });
-        return mockFetchResponse(404, "not found");
+        urls.push(typeof input === "string" ? input : input.toString());
+        return mockFetchResponse(200, config);
       };
       const uri = new URL("tailscale://tailnet/dns");
       const result = await tailnetDnsResource(uri);
+      assert.equal(urls.length, 1, "must be one unified call, not per-setting GETs");
+      assert.ok(urls[0].endsWith("/dns/configuration"), urls[0]);
       assert.equal(result.contents[0].uri, uri.href);
       assert.equal(result.contents[0].mimeType, "application/json");
-      const data = JSON.parse(result.contents[0].text);
-      assert.deepEqual(data.nameservers, { dns: ["1.1.1.1"] });
-      assert.deepEqual(data.searchPaths, { searchPaths: ["example.com"] });
-      assert.deepEqual(data.splitDns, { "internal.example": ["10.0.0.1"] });
-      assert.deepEqual(data.preferences, { magicDNS: true });
-      assert.equal(data.errors, undefined);
+      assert.deepEqual(JSON.parse(result.contents[0].text), config);
     });
 
-    it("two of four fail -> failed slots null and errors composed for each failure", async () => {
-      globalThis.fetch = async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/dns/nameservers")) return mockFetchResponse(200, { dns: ["1.1.1.1"] });
-        if (url.includes("/dns/searchpaths")) return mockFetchResponse(500, "search broken");
-        if (url.includes("/dns/split-dns")) return mockFetchResponse(200, { ok: true });
-        if (url.includes("/dns/preferences")) return mockFetchResponse(500, "prefs broken");
-        return mockFetchResponse(404, "not found");
-      };
+    it("failure -> atomic {error} carrying the API body", async () => {
+      globalThis.fetch = async () => mockFetchResponse(500, "dns broken");
       const uri = new URL("tailscale://tailnet/dns");
       const result = await tailnetDnsResource(uri);
-      const data = JSON.parse(result.contents[0].text);
-      assert.deepEqual(data.nameservers, { dns: ["1.1.1.1"] });
-      assert.equal(data.searchPaths, null);
-      assert.deepEqual(data.splitDns, { ok: true });
-      assert.equal(data.preferences, null);
-      assert.ok(data.errors);
-      // Exact text, not just `typeof === "string"`: each slot must carry the
-      // error body from its own sub-fetch. A regression that crossed the two
-      // slots, or replaced the body with a generic `HTTP 500`, would still pass
-      // a typeof check.
-      assert.equal(data.errors.searchPaths, "search broken");
-      assert.equal(data.errors.preferences, "prefs broken");
-      assert.equal(data.errors.nameservers, undefined);
-      assert.equal(data.errors.splitDns, undefined);
+      assert.deepEqual(JSON.parse(result.contents[0].text), { error: "dns broken" });
     });
 
-    // The other half of the four hand-written slots. The two-of-four test above
-    // only drives searchPaths and preferences, so the nameservers and splitDns
-    // failure arms (and their `: null` data fills) never ran. One failing slot
-    // at a time, with a body only that sub-fetch could have produced: a crossed
-    // assignment (`errors.splitDns = nameservers.error`) parks the message under
-    // the wrong DNS setting and sends the operator to the wrong config, and a
-    // dropped null fill leaves the failed slot missing from the payload instead
-    // of explicitly empty.
-    it("only nameservers fails -> that slot null, its own body in errors, other three absent", async () => {
-      // Shrink the backoff: 502 is a retryable gateway status on a GET, so the
-      // failing slot otherwise burns ~7s of real sleeps before it gives up.
-      process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "1";
-      globalThis.fetch = async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/dns/nameservers")) return mockFetchResponse(502, "ns broken");
-        if (url.includes("/dns/searchpaths")) return mockFetchResponse(200, { searchPaths: ["example.com"] });
-        if (url.includes("/dns/split-dns")) return mockFetchResponse(200, { ok: true });
-        if (url.includes("/dns/preferences")) return mockFetchResponse(200, { magicDNS: true });
-        return mockFetchResponse(404, "not found");
-      };
-      try {
-        const uri = new URL("tailscale://tailnet/dns");
-        const result = await tailnetDnsResource(uri);
-        const data = JSON.parse(result.contents[0].text);
-        assert.equal(data.nameservers, null);
-        assert.deepEqual(data.searchPaths, { searchPaths: ["example.com"] });
-        assert.deepEqual(data.splitDns, { ok: true });
-        assert.deepEqual(data.preferences, { magicDNS: true });
-        assert.ok(data.errors);
-        assert.equal(data.errors.nameservers, "ns broken");
-        assert.equal(data.errors.searchPaths, undefined);
-        assert.equal(data.errors.splitDns, undefined);
-        assert.equal(data.errors.preferences, undefined);
-      } finally {
-        delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
-      }
-    });
-
-    it("only splitDns fails -> that slot null, its own body in errors, other three absent", async () => {
-      // Same 502-on-a-GET backoff shrink as the nameservers case above.
-      process.env.TAILSCALE_RETRY_BASE_DELAY_MS = "1";
-      globalThis.fetch = async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/dns/nameservers")) return mockFetchResponse(200, { dns: ["1.1.1.1"] });
-        if (url.includes("/dns/searchpaths")) return mockFetchResponse(200, { searchPaths: ["example.com"] });
-        if (url.includes("/dns/split-dns")) return mockFetchResponse(502, "split broken");
-        if (url.includes("/dns/preferences")) return mockFetchResponse(200, { magicDNS: true });
-        return mockFetchResponse(404, "not found");
-      };
-      try {
-        const uri = new URL("tailscale://tailnet/dns");
-        const result = await tailnetDnsResource(uri);
-        const data = JSON.parse(result.contents[0].text);
-        assert.deepEqual(data.nameservers, { dns: ["1.1.1.1"] });
-        assert.deepEqual(data.searchPaths, { searchPaths: ["example.com"] });
-        assert.equal(data.splitDns, null);
-        assert.deepEqual(data.preferences, { magicDNS: true });
-        assert.ok(data.errors);
-        assert.equal(data.errors.splitDns, "split broken");
-        assert.equal(data.errors.nameservers, undefined);
-        assert.equal(data.errors.searchPaths, undefined);
-        assert.equal(data.errors.preferences, undefined);
-      } finally {
-        delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
-      }
-    });
-
-    it("failed slot with EMPTY body -> errors slot falls back to 'HTTP 500'", async () => {
-      // Same empty-body case as the devices/acl tests, on tailnetDnsResource's
-      // per-slot errors bag (one `||` fallback per sub-fetch). extractErrorMessage("")
-      // returns "" for an empty failure body and "" is not nullish, so only the
-      // falsy check names the status; under `??` the slot would hold "", which
-      // reads as "this slot failed for no reason". Catches a `||` -> `??` swap.
-      globalThis.fetch = async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/dns/nameservers")) return mockFetchResponse(200, { dns: ["1.1.1.1"] });
-        if (url.includes("/dns/searchpaths")) return mockFetchResponse(500, "");
-        if (url.includes("/dns/split-dns")) return mockFetchResponse(200, { ok: true });
-        if (url.includes("/dns/preferences")) return mockFetchResponse(200, { magicDNS: true });
-        return mockFetchResponse(404, "not found");
-      };
+    it("failure with EMPTY body -> {error: 'HTTP 500'}", async () => {
+      // Same `||` floor as the devices/acl arms: extractErrorMessage("") is ""
+      // and not nullish, so only the falsy check names the status.
+      globalThis.fetch = async () => mockFetchResponse(500, "");
       const uri = new URL("tailscale://tailnet/dns");
       const result = await tailnetDnsResource(uri);
-      const data = JSON.parse(result.contents[0].text);
-      assert.equal(data.searchPaths, null);
-      assert.ok(data.errors);
-      assert.equal(data.errors.searchPaths, "HTTP 500");
+      assert.deepEqual(JSON.parse(result.contents[0].text), { error: "HTTP 500" });
     });
   });
 
@@ -818,8 +761,9 @@ describe("server-wiring", () => {
 
 describe("formatTailnetMismatchWarning", () => {
   // TAILSCALE_OAUTH_TAILNET scopes the token to one tailnet while every other
-  // tool addresses `/tailnet/${getTailnet()}/...`. Set them differently and the
-  // whole surface 403s while the error text blames credentials.
+  // tool's path names the configured TAILSCALE_TAILNET (`/tailnet/<tailnet>/...`).
+  // Set them differently and the whole surface 403s while the error text blames
+  // credentials.
   it("returns null when TAILSCALE_OAUTH_TAILNET is unset", () => {
     assert.equal(formatTailnetMismatchWarning({}), null);
     assert.equal(formatTailnetMismatchWarning({ TAILSCALE_TAILNET: "example.com" }), null);
@@ -914,6 +858,10 @@ describe("forced-approval and large-result tool sets", () => {
     assert.deepEqual(
       [...FORCED_APPROVAL_TOOLS],
       [
+        "tailscale_create_key",
+        "tailscale_create_oauth_app",
+        "tailscale_create_org_tailnet",
+        "tailscale_create_webhook",
         "tailscale_delete_device",
         "tailscale_delete_key",
         "tailscale_delete_log_stream_config",
@@ -923,8 +871,12 @@ describe("forced-approval and large-result tool sets", () => {
         "tailscale_delete_user",
         "tailscale_delete_webhook",
         "tailscale_rotate_webhook_secret",
+        "tailscale_set_contacts",
         "tailscale_set_log_stream_config",
         "tailscale_update_acl",
+        "tailscale_update_key",
+        "tailscale_update_tailnet_settings",
+        "tailscale_update_user_role",
       ],
       "the forced-approval set changed -- removing an entry is a breaking change for operators relying on the prompt",
     );
@@ -1044,8 +996,9 @@ describe("the write surface each TAILSCALE_WRITE_GROUPS grant hands over", () =>
     // A NAME LITERAL, not derived from the annotations. Deriving it would make the
     // test agree with whatever the annotations happen to say, which is the drift it
     // exists to catch -- and the annotations are demonstrably not a security
-    // predicate (update_user_role is destructiveHint:false and its role enum includes
-    // "owner"; authorize_device is false while deauthorize_device is true).
+    // predicate (authorize_device is destructiveHint:false while its inverse
+    // deauthorize_device is true; the hint describes the call, not the grant it
+    // hands over under TAILSCALE_WRITE_GROUPS).
     //
     // WHY THIS TEST IS THE CONTROL: a group grant is a STANDING grant over the group's
     // FUTURE contents. Adding a write tool to devices.ts widens every deployment that
@@ -1193,6 +1146,22 @@ describe("formatBannerFilterSuffix write-gate rendering", () => {
 
   it("keeps the bare readonly wording when no grant was overridden", () => {
     assert.equal(formatBannerFilterSuffix({ ...base, readonlyMode: true }), "readonly");
+  });
+
+  it("renders both the readonly override and write=none when a grant was voided", () => {
+    // The combined state filterTools produces when TAILSCALE_READONLY=1 meets an
+    // unresolved load filter (writeGroups: [] + writeGroupsOverriddenByReadonly):
+    // the operator set a grant, readonly voided it, and the load filter emptied the
+    // scope. The banner must show both, not a bare `readonly`.
+    assert.equal(
+      formatBannerFilterSuffix({
+        ...base,
+        readonlyMode: true,
+        writeGroups: [],
+        writeGroupsOverriddenByReadonly: true,
+      }),
+      "readonly (TAILSCALE_WRITE_GROUPS ignored), write=none",
+    );
   });
 
   it("composes with the group and profile segments", () => {

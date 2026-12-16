@@ -670,6 +670,171 @@ describe("deployAcl", () => {
     );
   });
 
+  it("refuses to deploy when TAILSCALE_READONLY is on, before reading the policy or any fetch", async () => {
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_READONLY = "1";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return mockFetchResponse(200, {});
+    };
+
+    // A nonexistent path proves the gate runs before readPolicyFile: the
+    // failure names the gate, not "Failed to read".
+    await assert.rejects(async () => deployAcl("/nonexistent/acl.json"), { name: "CliFailure" });
+    assert.equal(process.exitCode, undefined);
+    assert.equal(fetchCalls, 0);
+    assert.ok(
+      consoleErrors.some((e) => e.includes("TAILSCALE_READONLY")),
+      `expected the readonly gate to be named, got: ${JSON.stringify(consoleErrors)}`,
+    );
+  });
+
+  it("refuses to deploy when TAILSCALE_WRITE_GROUPS excludes acl", async () => {
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_WRITE_GROUPS = "dns";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return mockFetchResponse(200, {});
+    };
+
+    await assert.rejects(async () => deployAcl(aclFile), { name: "CliFailure" });
+    assert.equal(process.exitCode, undefined);
+    assert.equal(fetchCalls, 0);
+    assert.ok(
+      consoleErrors.some((e) => e.includes("TAILSCALE_WRITE_GROUPS") && e.includes('"acl"')),
+      `expected the write gate to name acl, got: ${JSON.stringify(consoleErrors)}`,
+    );
+  });
+
+  it("still deploys when TAILSCALE_WRITE_GROUPS includes acl", async () => {
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_WRITE_GROUPS = "acl";
+    let deployCalled = false;
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!init?.method || init.method === "GET") {
+        return mockFetchResponse(200, '{ "acls": [] }', { etag: '"etag-1"' });
+      }
+      if (url.includes("/acl/validate")) {
+        return mockFetchResponse(200, "");
+      }
+      deployCalled = true;
+      return mockFetchResponse(200, {});
+    };
+
+    await deployAcl(aclFile);
+
+    assert.ok(deployCalled, "an acl grant must let the deploy through");
+    assert.ok(consoleLogs.some((l) => l.includes("deployed successfully")));
+  });
+
+  it("refuses to deploy when TAILSCALE_PROFILE is unknown, before reading the policy or any fetch", async () => {
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_PROFILE = "minmal";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return mockFetchResponse(200, {});
+    };
+
+    // A nonexistent path proves the gate runs before readPolicyFile.
+    await assert.rejects(async () => deployAcl("/nonexistent/acl.json"), { name: "CliFailure" });
+    assert.equal(process.exitCode, undefined);
+    assert.equal(fetchCalls, 0);
+    assert.ok(
+      consoleErrors.some((e) => e.includes("TAILSCALE_PROFILE") && e.includes('"acl"')),
+      `expected the load-filter gate to name TAILSCALE_PROFILE and acl, got: ${JSON.stringify(consoleErrors)}`,
+    );
+  });
+
+  it("refuses to deploy when TAILSCALE_PROFILE=minimal does not include the acl group", async () => {
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_PROFILE = "minimal";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return mockFetchResponse(200, {});
+    };
+
+    await assert.rejects(async () => deployAcl(aclFile), { name: "CliFailure" });
+    assert.equal(process.exitCode, undefined);
+    assert.equal(fetchCalls, 0);
+    assert.ok(
+      consoleErrors.some((e) => e.includes("TAILSCALE_PROFILE") && e.includes('"acl"')),
+      `expected the load-filter gate to name TAILSCALE_PROFILE and acl, got: ${JSON.stringify(consoleErrors)}`,
+    );
+  });
+
+  it("refuses to deploy when TAILSCALE_TOOLS excludes acl", async () => {
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_TOOLS = "dns";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return mockFetchResponse(200, {});
+    };
+
+    await assert.rejects(async () => deployAcl(aclFile), { name: "CliFailure" });
+    assert.equal(process.exitCode, undefined);
+    assert.equal(fetchCalls, 0);
+    assert.ok(
+      consoleErrors.some((e) => e.includes("TAILSCALE_TOOLS") && e.includes('"acl"')),
+      `expected the load-filter gate to name TAILSCALE_TOOLS and acl, got: ${JSON.stringify(consoleErrors)}`,
+    );
+  });
+
+  it("refuses to deploy when every TAILSCALE_TOOLS group is unknown, naming TAILSCALE_TOOLS", async () => {
+    // filterTools ignores an all-unknown TAILSCALE_TOOLS as a load filter and
+    // withholds every write (loadFilterUnresolved). The gate must refuse and
+    // blame TAILSCALE_TOOLS, not the generic PROFILE/TOOLS pair.
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_TOOLS = "devises";
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return mockFetchResponse(200, {});
+    };
+
+    await assert.rejects(async () => deployAcl(aclFile), { name: "CliFailure" });
+    assert.equal(process.exitCode, undefined);
+    assert.equal(fetchCalls, 0);
+    assert.ok(
+      consoleErrors.some((e) => e.includes("TAILSCALE_TOOLS") && e.includes('"acl"')),
+      `expected the load-filter gate to name TAILSCALE_TOOLS and acl, got: ${JSON.stringify(consoleErrors)}`,
+    );
+    assert.ok(
+      !consoleErrors.some((e) => /TAILSCALE_PROFILE\/TAILSCALE_TOOLS/.test(e)),
+      `an all-unknown TOOLS must not fall back to the generic pair, got: ${JSON.stringify(consoleErrors)}`,
+    );
+  });
+
+  it("still deploys when TAILSCALE_TOOLS includes acl and TAILSCALE_PROFILE is a valid profile", async () => {
+    // A valid TOOLS overrides a typo'd PROFILE (README: TOOLS overrides PROFILE),
+    // so the load filter resolved and includes acl -- the deploy must go through.
+    const { deployAcl } = await import("./cli.js");
+    process.env.TAILSCALE_PROFILE = "minmal";
+    process.env.TAILSCALE_TOOLS = "acl";
+    let deployCalled = false;
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!init?.method || init.method === "GET") {
+        return mockFetchResponse(200, '{ "acls": [] }', { etag: '"etag-1"' });
+      }
+      if (url.includes("/acl/validate")) {
+        return mockFetchResponse(200, "");
+      }
+      deployCalled = true;
+      return mockFetchResponse(200, {});
+    };
+
+    await deployAcl(aclFile);
+    assert.ok(deployCalled, "a valid TAILSCALE_TOOLS naming acl must let the deploy through");
+  });
+
   it("should send HuJSON content type for validation and deploy", async () => {
     const { deployAcl } = await import("./cli.js");
     const contentTypes: string[] = [];

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { cancelled, currentRequestSignal, runWithRequestSignal } from "./request-context.js";
+import { createSlotLimiter } from "./semaphore.js";
 import { AMBIENT_ENV } from "./tool-test-harness.js";
 
 // We need to mock fetch before importing api module, so we use dynamic imports
@@ -110,28 +112,46 @@ describe("API client", () => {
       assert.equal(apiModule.getTailnet(), "-");
     });
 
-    it("is deliberately NOT URL-encoded when interpolated into a path", async () => {
-      // Pins a decision, not an accident (see the getTailnet doc comment):
-      // deviceId / attributeKey / serviceName ARE encPath'd because they are
-      // caller-supplied tool input; the tailnet is trusted operator env and is
-      // surfaced verbatim in tool output (tailscale_status), so encoding it
-      // would corrupt the human-readable value while being a no-op for the real
-      // values it can hold ("-" or an org slug).
-      //
-      // This test exists so a consistency-minded refactor that wraps it in
-      // encPath fails loudly here and reads the rationale. REVISIT if
-      // TAILSCALE_TAILNET ever becomes settable from tool input rather than
-      // process env -- at that point it becomes a traversal surface and the
-      // decision flips.
+    it("stays raw for display while tailnetSegment() confines the path segment", async () => {
+      // Pins the split decision, not an accident (see the getTailnet doc comment):
+      // the tailnet is operator env and is surfaced verbatim in tool output
+      // (tailscale_status), so getTailnet() itself must stay unencoded or the
+      // human-readable value is corrupted. A path, though, carries the value as
+      // ONE segment -- "/" or ".." there would retarget the request -- so every
+      // `/tailnet/${...}/...` interpolation goes through tailnetSegment().
       process.env.TAILSCALE_TAILNET = "org/with-slash";
+      assert.equal(apiModule.getTailnet(), "org/with-slash", "getTailnet() is the raw display value");
       let capturedUrl = "";
       globalThis.fetch = async (input: RequestInfo | URL) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         return mockFetchResponse(200, {});
       };
-      await apiModule.apiGet(`/tailnet/${apiModule.getTailnet()}/devices`);
-      assert.ok(capturedUrl.includes("/tailnet/org/with-slash/devices"), `expected raw slash, got: ${capturedUrl}`);
-      assert.ok(!capturedUrl.includes("org%2Fwith-slash"), "tailnet must not be percent-encoded");
+      await apiModule.apiGet(`/tailnet/${apiModule.tailnetSegment()}/devices`);
+      assert.ok(
+        capturedUrl.includes("/tailnet/org%2Fwith-slash/devices"),
+        `expected an encoded segment, got: ${capturedUrl}`,
+      );
+      assert.ok(
+        !capturedUrl.includes("/tailnet/org/with-slash/devices"),
+        `a raw slash would retarget the request, got: ${capturedUrl}`,
+      );
+    });
+
+    it("refuses blank, '.' and '..' as a path segment, like any other identifier", () => {
+      // encPath's refusal applies here for the same reason it does to a deviceId:
+      // a dot segment is collapsed by the URL parser onto another resource.
+      // getTailnet() cannot produce "" itself (it falls back to "-"), so the
+      // refusal is reachable only via encPath -- pinned here so tailnetSegment
+      // is never reimplemented as a bare encodeURIComponent.
+      for (const bad of ["", ".", ".."]) {
+        assert.throws(
+          () => apiModule.encPath(bad),
+          (err: Error) => err.message.includes(JSON.stringify(bad)),
+          `${JSON.stringify(bad)} must be refused`,
+        );
+      }
+      process.env.TAILSCALE_TAILNET = "..";
+      assert.throws(() => apiModule.tailnetSegment(), /Invalid identifier "\.\."/);
     });
   });
 
@@ -3973,6 +3993,501 @@ describe("API client", () => {
       await assert.rejects(() => apiModule.apiGet("/test"), {
         message: /admin\/settings\/trust-credentials[\s\S]*api-only-1[\s\S]*'all' scope/,
       });
+    });
+
+    it("caps a long non-ok token-endpoint body at 200 chars, like the non-JSON path", async () => {
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "client-id";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "client-secret";
+      apiModule.__resetOAuthTokenCacheForTests();
+      const longBody = `<html>${"x".repeat(5000)}</html>`;
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/oauth/token")) return mockFetchResponse(500, longBody);
+        return mockFetchResponse(200, {});
+      };
+      try {
+        await assert.rejects(
+          () => apiModule.apiGet("/devices"),
+          (err: Error) => {
+            assert.equal(err.message, `OAuth token exchange failed (500): ${longBody.slice(0, 200)}....`);
+            assert.ok(err.message.length < 300, `the body must be an excerpt, got ${err.message.length} chars`);
+            return true;
+          },
+        );
+      } finally {
+        delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
+        delete process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
+        apiModule.__resetOAuthTokenCacheForTests();
+      }
+    });
+
+    it("returns the cancelled envelope at once when the client cancels during a shared OAuth exchange", async () => {
+      // The shared exchange itself is NOT tied to the initiator's signal (a
+      // joiner would inherit its abort). Each caller races it against its own
+      // signal, so the cancelled caller answers immediately with the cancelled
+      // envelope and sends no API request, while the exchange keeps running.
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "client-id";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "client-secret";
+      apiModule.__resetOAuthTokenCacheForTests();
+      let tokenEntered: (() => void) | null = null;
+      const tokenStarted = new Promise<void>((resolve) => {
+        tokenEntered = resolve;
+      });
+      let releaseToken: () => void = () => {};
+      let devicesFetches = 0;
+      let tokenFetches = 0;
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (!url.includes("/oauth/token")) {
+          devicesFetches++;
+          return mockFetchResponse(200, {});
+        }
+        tokenFetches++;
+        tokenEntered?.();
+        tokenEntered = null;
+        await new Promise<void>((resolve) => {
+          releaseToken = resolve;
+        });
+        return mockFetchResponse(200, { access_token: "tk-after-cancel", expires_in: 3600 });
+      };
+      try {
+        const controller = new AbortController();
+        const pending = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/devices"));
+        await tokenStarted;
+        controller.abort();
+        const res = await pending;
+        assert.equal(res.ok, false);
+        assert.equal(res.status, 0);
+        assert.equal(res.error, "Request cancelled by the client.");
+        assert.equal(devicesFetches, 0, "a cancelled call must not dispatch the API request");
+        releaseToken();
+        // The exchange still completes and its token is cached for the next call.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const after = await apiModule.apiGet("/after");
+        assert.equal(after.ok, true);
+        assert.equal(tokenFetches, 1, "the in-flight exchange is reused, not re-fetched");
+      } finally {
+        releaseToken();
+        delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
+        delete process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
+        apiModule.__resetOAuthTokenCacheForTests();
+      }
+    });
+
+    it("a joiner is not failed by another caller cancelling the shared OAuth exchange", async () => {
+      // Regression: tying the shared promise to the initiator's signal made one
+      // caller's abort fail every concurrent joiner. The joiner must complete
+      // and get the token.
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "client-id";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "client-secret";
+      apiModule.__resetOAuthTokenCacheForTests();
+      let tokenEntered: (() => void) | null = null;
+      const tokenStarted = new Promise<void>((resolve) => {
+        tokenEntered = resolve;
+      });
+      let tokenFetches = 0;
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (!url.includes("/oauth/token")) return mockFetchResponse(200, { ok: true });
+        tokenFetches++;
+        tokenEntered?.();
+        tokenEntered = null;
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(mockFetchResponse(200, { access_token: "tk-join", expires_in: 3600 })), 20);
+        });
+      };
+      try {
+        const controller = new AbortController();
+        const cancelled = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/a"));
+        await tokenStarted;
+        const joiner = apiModule.apiGet("/b");
+        controller.abort();
+        const [cancelledRes, joinerRes] = await Promise.all([cancelled, joiner]);
+        assert.equal(cancelledRes.error, "Request cancelled by the client.");
+        assert.equal(joinerRes.ok, true, `the uncancelled joiner must succeed: ${joinerRes.error}`);
+        assert.equal(tokenFetches, 1, "both callers share one exchange");
+      } finally {
+        delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
+        delete process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
+        apiModule.__resetOAuthTokenCacheForTests();
+      }
+    });
+  });
+
+  describe("Request cancellation (request-context signal)", () => {
+    it("returns the cancelled envelope at once, without queueing or fetching, when already aborted", async () => {
+      // Cap 1 with a blocker holding the only slot: an already-cancelled call
+      // that queued would wait on the blocker (2s) or burn its budget. The
+      // entry check answers before queueing at all, so it returns immediately
+      // and the blocker is never joined.
+      process.env.TAILSCALE_MAX_CONCURRENT = "1";
+      apiModule.__resetConcurrencyStateForTests();
+      let fetchCalls = 0;
+      let releaseBlocker: () => void = () => {};
+      globalThis.fetch = async () => {
+        fetchCalls++;
+        await new Promise<void>((resolve) => {
+          releaseBlocker = resolve;
+        });
+        return mockFetchResponse(200, { ok: true });
+      };
+      try {
+        const blocker = apiModule.apiGet("/blocker");
+        // Let the blocker take the slot.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(fetchCalls, 1);
+        const controller = new AbortController();
+        controller.abort();
+        const startedAt = Date.now();
+        const res = await runWithRequestSignal(controller.signal, () => apiModule.apiGet("/late"));
+        const elapsed = Date.now() - startedAt;
+        assert.equal(res.ok, false);
+        assert.equal(res.status, 0);
+        assert.equal(res.error, "Request cancelled by the client.");
+        assert.ok(elapsed < 500, `a cancelled call must not wait for a slot, took ${elapsed}ms`);
+        assert.equal(fetchCalls, 1, "the cancelled call must not have fetched");
+        releaseBlocker();
+        await blocker;
+      } finally {
+        releaseBlocker();
+        delete process.env.TAILSCALE_MAX_CONCURRENT;
+        apiModule.__resetConcurrencyStateForTests();
+      }
+    });
+
+    it("returns the cancelled envelope promptly when a queued call is aborted behind TAILSCALE_MAX_CONCURRENT", async () => {
+      // Cap 1 with a blocker holding the slot. The queued caller's signal fires
+      // while it is waiting: the slot limiter must drop it from the queue and
+      // the call must answer "cancelled" at once, not sit until a slot frees or
+      // the budget expires.
+      process.env.TAILSCALE_MAX_CONCURRENT = "1";
+      apiModule.__resetConcurrencyStateForTests();
+      let blockerEntered: (() => void) | null = null;
+      const blockerInFlight = new Promise<void>((resolve) => {
+        blockerEntered = resolve;
+      });
+      let releaseBlocker: () => void = () => {};
+      globalThis.fetch = async () => {
+        blockerEntered?.();
+        blockerEntered = null;
+        await new Promise<void>((resolve) => {
+          releaseBlocker = resolve;
+        });
+        return mockFetchResponse(200, { ok: true });
+      };
+      try {
+        const blocker = apiModule.apiGet("/blocker");
+        await blockerInFlight;
+        const controller = new AbortController();
+        const startedAt = Date.now();
+        const queued = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/queued"));
+        // Let the call reach the queue, then abort.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        controller.abort();
+        const res = await queued;
+        const elapsed = Date.now() - startedAt;
+        assert.equal(res.ok, false);
+        assert.equal(res.status, 0);
+        assert.equal(res.error, "Request cancelled by the client.");
+        assert.ok(elapsed < 500, `a queued call must answer on abort, took ${elapsed}ms`);
+        // The aborted waiter must not hold or leak the slot: after the blocker
+        // finishes, a fresh call acquires immediately.
+        releaseBlocker();
+        await blocker;
+        globalThis.fetch = async () => mockFetchResponse(200, { ok: true });
+        const after = await apiModule.apiGet("/after");
+        assert.equal(after.ok, true, `slot leaked to an aborted waiter: ${after.error}`);
+      } finally {
+        releaseBlocker();
+        delete process.env.TAILSCALE_MAX_CONCURRENT;
+        apiModule.__resetConcurrencyStateForTests();
+      }
+    });
+
+    it("releases the slot when the client aborts in the same turn the blocker releases", async () => {
+      // The grant and the abort can land in the same turn: the blocker is told
+      // to release and the queued caller's signal fires right after, with the
+      // release's microtasks still pending. The exact interleaving of
+      // slotLimiter's grant versus the signal's abort is not controllable from
+      // this seam (the release runs inside the blocker's async chain), so what
+      // is pinned is the observable contract: the queued call answers
+      // "cancelled", no fetch is sent for it, and the slot is not leaked -- a
+      // fresh call acquires immediately once the blocker has finished.
+      process.env.TAILSCALE_MAX_CONCURRENT = "1";
+      apiModule.__resetConcurrencyStateForTests();
+      let blockerEntered: (() => void) | null = null;
+      const blockerInFlight = new Promise<void>((resolve) => {
+        blockerEntered = resolve;
+      });
+      let releaseBlocker: () => void = () => {};
+      let fetches = 0;
+      globalThis.fetch = async () => {
+        fetches++;
+        if (fetches === 1) {
+          blockerEntered?.();
+          blockerEntered = null;
+          await new Promise<void>((resolve) => {
+            releaseBlocker = resolve;
+          });
+        }
+        return mockFetchResponse(200, { ok: true });
+      };
+      try {
+        const blocker = apiModule.apiGet("/blocker");
+        await blockerInFlight;
+        const controller = new AbortController();
+        const queued = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/queued"));
+        // Let the call reach the queue behind the blocker.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        releaseBlocker();
+        controller.abort();
+        const res = await queued;
+        assert.equal(res.ok, false);
+        assert.equal(res.status, 0);
+        assert.equal(res.error, "Request cancelled by the client.");
+        await blocker;
+        assert.equal(fetches, 1, "the cancelled queued call must not have fetched");
+        const after = await apiModule.apiGet("/after");
+        assert.equal(after.ok, true, `slot leaked to an aborted waiter: ${after.error}`);
+      } finally {
+        releaseBlocker();
+        delete process.env.TAILSCALE_MAX_CONCURRENT;
+        apiModule.__resetConcurrencyStateForTests();
+      }
+    });
+
+    it("reports cancellation, not a body-read failure, when the client aborts during response.text()", async () => {
+      // Headers already arrived (HTTP 200), then the client aborts and the body
+      // read rejects with the AbortError shape. The outer catch used to word this
+      // "Failed to read response body ... (HTTP 200): This operation was aborted".
+      const controller = new AbortController();
+      let textEntered: (() => void) | null = null;
+      const textStarted = new Promise<void>((resolve) => {
+        textEntered = resolve;
+      });
+      const responseLike = {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: () => {
+          textEntered?.();
+          textEntered = null;
+          return new Promise<string>((_resolve, reject) => {
+            controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+          });
+        },
+      } as unknown as Response;
+      globalThis.fetch = async () => responseLike;
+      const pending = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/slow-body"));
+      // Deterministic sync point: headers handled, body read in progress.
+      await textStarted;
+      controller.abort();
+      const res = await pending;
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 0);
+      assert.equal(res.error, "Request cancelled by the client.");
+      assert.ok(!/Failed to read response body/.test(res.error ?? ""));
+    });
+
+    it("cancels an in-flight fetch and reports cancellation rather than a timeout", async () => {
+      // The combined signal (per-attempt timeout + request signal) reaches
+      // fetch. Aborting the client rejects the fetch with an AbortError -- the
+      // same shape the per-attempt timeout produces -- and the catch arm has to
+      // tell them apart: "cancelled", not "timed out".
+      let seenSignal: AbortSignal | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          seenSignal = init?.signal ?? undefined;
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      const controller = new AbortController();
+      const pending = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/slow"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.ok(seenSignal, "fetch must receive a signal");
+      controller.abort();
+      const res = await pending;
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 0);
+      assert.equal(res.error, "Request cancelled by the client.");
+      assert.ok(!/timed out/.test(res.error ?? ""));
+    });
+
+    it("aborts the backoff sleep and does not retry once the client cancels", async () => {
+      // A retryable 429 with a 30s Retry-After: without abortable sleeps the
+      // call would sit in the backoff for 30s. Aborting during the sleep must
+      // wake it, and the loop-top check must return the cancelled envelope
+      // without a second attempt.
+      let attempts = 0;
+      let sleepEntered: () => void = () => {};
+      const sleepStarted = new Promise<void>((resolve) => {
+        sleepEntered = resolve;
+      });
+      globalThis.fetch = async () => {
+        attempts++;
+        // Signal that the retry decision has been made and the sleep is about
+        // to start.
+        queueMicrotask(() => sleepEntered());
+        return mockFetchResponse(429, "slow down", { "retry-after": "30" });
+      };
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      const pending = runWithRequestSignal(controller.signal, () => apiModule.apiGet("/rate-limited"));
+      await sleepStarted;
+      // The loop has drained the body and entered sleepWithSignal by now.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort();
+      const res = await pending;
+      const elapsed = Date.now() - startedAt;
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 0);
+      assert.equal(res.error, "Request cancelled by the client.");
+      assert.equal(attempts, 1, "a cancelled call must not retry");
+      assert.ok(elapsed < 2000, `the backoff sleep must end on abort, took ${elapsed}ms`);
+    });
+
+    it("leaves behavior unchanged when no request signal is in context", async () => {
+      // The ambient-context read returns undefined outside runWithRequestSignal;
+      // apiRequest must still fetch with only AbortSignal.timeout and succeed.
+      let seenSignal: AbortSignal | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seenSignal = init?.signal ?? undefined;
+        return mockFetchResponse(200, { ok: true });
+      };
+      const res = await apiModule.apiGet("/plain");
+      assert.equal(res.ok, true);
+      assert.ok(seenSignal instanceof AbortSignal, "fetch still gets a timeout signal");
+      assert.equal(currentRequestSignal(), undefined);
+    });
+
+    it("runs fn with the signal in scope and restores the previous context after", async () => {
+      const controller = new AbortController();
+      assert.equal(currentRequestSignal(), undefined);
+      assert.equal(cancelled(currentRequestSignal()), false, "no signal means not cancelled");
+      const inner = await runWithRequestSignal(controller.signal, async () => {
+        assert.equal(currentRequestSignal(), controller.signal);
+        assert.equal(cancelled(currentRequestSignal()), false);
+        controller.abort();
+        assert.equal(cancelled(currentRequestSignal()), true);
+        // Nested contexts shadow the outer one and pop back to it.
+        const other = new AbortController();
+        await runWithRequestSignal(other.signal, async () => {
+          assert.equal(currentRequestSignal(), other.signal);
+        });
+        assert.equal(currentRequestSignal(), controller.signal);
+        return "done";
+      });
+      assert.equal(inner, "done");
+      assert.equal(currentRequestSignal(), undefined);
+    });
+  });
+
+  describe("Shared slot limiter (semaphore.ts)", () => {
+    it("hands a released slot straight to the longest waiter, FIFO, without dipping the count", async () => {
+      const limiter = createSlotLimiter();
+      assert.equal(await limiter.acquire(1, 100), true);
+      const order: string[] = [];
+      const second = limiter.acquire(1, 1_000).then((got) => {
+        order.push("second");
+        return got;
+      });
+      const third = limiter.acquire(1, 1_000).then((got) => {
+        order.push("third");
+        return got;
+      });
+      // A fresh arrival while the slot is held must queue behind both waiters.
+      const fourth = limiter.acquire(1, 1_000).then((got) => {
+        order.push("fourth");
+        return got;
+      });
+      limiter.release(); // handed to second; count stays 1
+      // The hand-off never decremented the count, so a fresh arrival issued in
+      // the same tick must queue (and here time out) rather than take a slot.
+      assert.equal(
+        await limiter.acquire(1, 20),
+        false,
+        "a fresh acquire must queue behind the in-flight hand-off, not steal a slot",
+      );
+      assert.equal(await second, true);
+      limiter.release(); // handed to third
+      assert.equal(await third, true);
+      limiter.release(); // handed to fourth
+      assert.equal(await fourth, true);
+      limiter.release(); // nobody waiting: count drops to 0
+      assert.deepEqual(order, ["second", "third", "fourth"]);
+      // With the count back at 0, a fresh acquire succeeds immediately.
+      assert.equal(await limiter.acquire(1, 100), true);
+      limiter.release();
+    });
+
+    it("times an acquire out without taking a slot, and removes the waiter from the queue", async () => {
+      const limiter = createSlotLimiter();
+      assert.equal(await limiter.acquire(1, 100), true);
+      const got = await limiter.acquire(1, 20);
+      assert.equal(got, false, "a waiter past its maxWaitMs resolves false");
+      // The timed-out waiter is gone: the release returns the slot to the count
+      // (no dead hand-off), so a fresh acquire succeeds immediately.
+      limiter.release();
+      assert.equal(await limiter.acquire(1, 50), true, "no slot was leaked to the timed-out waiter");
+      limiter.release();
+    });
+
+    it("reset clears the count and settles queued waiters as false", async () => {
+      const limiter = createSlotLimiter();
+      assert.equal(await limiter.acquire(1, 100), true);
+      const queued = limiter.acquire(1, 5_000);
+      limiter.reset();
+      assert.equal(await queued, false, "reset must not leave a waiter dangling or grant it a phantom slot");
+      assert.equal(await limiter.acquire(1, 100), true, "the count is back to 0 after reset");
+      limiter.release();
+    });
+
+    it("aborts a queued acquire: resolves false, leaves the queue, and the slot goes to the next waiter", async () => {
+      const limiter = createSlotLimiter();
+      assert.equal(await limiter.acquire(1, 100), true); // holder
+      const controller = new AbortController();
+      const aborted = limiter.acquire(1, 5_000, controller.signal);
+      const next = limiter.acquire(1, 5_000);
+      controller.abort();
+      assert.equal(await aborted, false, "an aborted waiter resolves false and holds no slot");
+      // The aborted waiter left the queue: the release lands on the next waiter
+      // (not a dead hand-off that leaks the slot).
+      limiter.release();
+      assert.equal(await next, true, "the slot must pass to the waiter behind the aborted one");
+      // Count is still 1 by hand-off, so a fresh arrival queues and times out.
+      assert.equal(await limiter.acquire(1, 20), false);
+      limiter.release(); // nobody waiting: count drops to 0
+      assert.equal(await limiter.acquire(1, 50), true, "no slot was leaked to the aborted waiter");
+      limiter.release();
+    });
+
+    it("an already-aborted signal never queues and never takes a free slot", async () => {
+      const limiter = createSlotLimiter();
+      const controller = new AbortController();
+      controller.abort();
+      const res = await limiter.acquireResult(1, 100, controller.signal);
+      assert.equal(res.granted, false);
+      // Nothing was taken: a fresh acquire succeeds immediately.
+      assert.equal(await limiter.acquire(1, 100), true);
+      limiter.release();
+    });
+
+    it("acquireResult reports waitedMs 0 for an immediate grant and the served wait for a queued one", async () => {
+      const limiter = createSlotLimiter();
+      const immediate = await limiter.acquireResult(2, 100);
+      assert.equal(immediate.granted, true);
+      assert.equal(immediate.waitedMs, 0, "an immediate grant must not bill any queue time");
+      // Fill the second slot so the next acquire has to queue.
+      assert.equal(await limiter.acquire(2, 100), true);
+      const queued = limiter.acquireResult(2, 1_000);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      limiter.release(); // handed straight to the queued waiter
+      const got = await queued;
+      assert.equal(got.granted, true);
+      assert.ok(got.waitedMs >= 20, `expected queue wait to be reported, got waitedMs=${got.waitedMs}`);
+      limiter.reset();
     });
   });
 });

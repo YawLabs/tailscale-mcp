@@ -1292,11 +1292,14 @@ describe("Tool handlers", () => {
       const handler = findTool(statusTools, "tailscale_status").handler;
       const result = (await handler()) as {
         ok: boolean;
-        data: { settings: unknown; deviceCount: number; errors?: Record<string, string> };
+        data: { settings: unknown; deviceCount: number; connected: boolean; errors?: Record<string, string> };
       };
       assert.ok(result.ok);
       assert.equal(result.data.settings, null);
       assert.equal(result.data.deviceCount, 1);
+      // BOTH reads must succeed to call authentication valid: one 200 only
+      // proves SOME request authenticated.
+      assert.equal(result.data.connected, false);
       assert.ok(result.data.errors);
       assert.ok(result.data.errors.settings);
       assert.ok(!("devices" in result.data.errors));
@@ -1315,11 +1318,12 @@ describe("Tool handlers", () => {
       const handler = findTool(statusTools, "tailscale_status").handler;
       const result = (await handler()) as {
         ok: boolean;
-        data: { deviceCount: number | null; settings: unknown; errors?: Record<string, string> };
+        data: { deviceCount: number | null; settings: unknown; connected: boolean; errors?: Record<string, string> };
       };
       assert.ok(result.ok);
       assert.equal(result.data.deviceCount, null);
       assert.ok(result.data.settings);
+      assert.equal(result.data.connected, false);
       assert.ok(result.data.errors);
       assert.ok(result.data.errors.devices);
     });
@@ -3910,34 +3914,226 @@ describe("Tool handlers", () => {
   });
 
   describe("tailscale_update_service", () => {
-    it("should PUT the cleaned body with encoded serviceName", async () => {
+    it("reads the current service, then PUTs the merged body with encoded serviceName", async () => {
       const { serviceTools } = await import("./tools/services.js");
-      let capturedUrl = "";
-      let capturedMethod = "";
-      let capturedBody: string | undefined;
+      const calls: Array<{ method: string; url: string; body: string | undefined }> = [];
       globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        capturedUrl = typeof input === "string" ? input : input.toString();
-        capturedMethod = init?.method ?? "GET";
-        capturedBody = init?.body as string;
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        calls.push({ method, url, body: init?.body as string | undefined });
+        if (method === "GET") {
+          return mockFetchResponse(200, {
+            name: "svc:web",
+            ports: ["tcp:80"],
+            tags: ["tag:old"],
+            comment: "old",
+          });
+        }
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(serviceTools, "tailscale_update_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      // comment is deliberately omitted: the PUT must carry the CURRENT comment
+      // ("old") from the GET, while ports/tags come from the caller. Supplying all
+      // three fields would make the merged PUT equal the caller's body and prove
+      // nothing about preservation.
+      const result = (await handler({
+        serviceName: "svc:web",
+        ports: ["tcp:443"],
+        tags: ["tag:prod"],
+      })) as { ok: boolean };
+      // The PUT replaces the whole service, so the handler must read first and
+      // send the merged whole back, not a sparse body.
+      assert.deepEqual(
+        calls.map((c) => c.method),
+        ["GET", "PUT"],
+      );
+      for (const call of calls) {
+        assert.ok(call.url.includes("/vip-services/svc%3Aweb"), call.url);
+        // serviceName lives in the URL as an encoded path segment, never raw
+        assert.ok(!call.url.includes("/vip-services/svc:web"), call.url);
+      }
+      const parsed = JSON.parse(calls[1].body!);
+      assert.deepEqual(parsed, {
+        name: "svc:web",
+        ports: ["tcp:443"],
+        tags: ["tag:prod"],
+        comment: "old",
+      });
+      assert.ok(!("serviceName" in parsed), "serviceName belongs in the URL, not the body");
+      assert.equal(parsed.name, "svc:web", "name is still sent in the body");
+      assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("creates the service via PUT with the caller's sparse body plus name when the read returns 404", async () => {
+      // The API's PUT is create-or-update, so a not-yet-created service must not
+      // fail the update with the GET's 404 envelope: proceed to PUT a create body.
+      const { serviceTools } = await import("./tools/services.js");
+      const calls: Array<{ method: string; url: string; body: string | undefined }> = [];
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        calls.push({ method, url, body: init?.body as string | undefined });
+        if (method === "GET") {
+          return mockFetchResponse(404, { message: "service not found" });
+        }
         return mockFetchResponse(200, {});
       };
       const handler = findTool(serviceTools, "tailscale_update_service").handler as (
         input: Record<string, unknown>,
       ) => Promise<unknown>;
       const result = (await handler({
-        serviceName: "svc:web",
-        ports: ["tcp:443"],
-        tags: ["tag:prod"],
-        comment: "web frontend",
+        serviceName: "svc:new",
+        ports: ["tcp:8443"],
       })) as { ok: boolean };
-      assert.equal(capturedMethod, "PUT");
-      assert.ok(capturedUrl.includes("/vip-services/svc%3Aweb"));
-      const parsed = JSON.parse(capturedBody!);
-      assert.deepEqual(parsed.ports, ["tcp:443"]);
-      assert.deepEqual(parsed.tags, ["tag:prod"]);
-      assert.equal(parsed.comment, "web frontend");
-      assert.ok(!("serviceName" in parsed), "serviceName belongs in the URL, not the body");
+      assert.deepEqual(
+        calls.map((c) => c.method),
+        ["GET", "PUT"],
+        "a 404 read must still reach the create-or-update PUT",
+      );
+      assert.ok(calls[1].url.includes("/vip-services/svc%3Anew"), calls[1].url);
+      const parsed = JSON.parse(calls[1].body!);
+      assert.deepEqual(parsed, {
+        name: "svc:new",
+        ports: ["tcp:8443"],
+      });
       assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("creates the service via PUT with every caller-supplied field on a 404 read", async () => {
+      // With no current service to merge, a field dropped from the create body
+      // is silently missing from the service that gets created.
+      const { serviceTools } = await import("./tools/services.js");
+      const calls: Array<{ method: string; body: string | undefined }> = [];
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        calls.push({ method, body: init?.body as string | undefined });
+        if (method === "GET") {
+          return mockFetchResponse(404, { message: "service not found" });
+        }
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(serviceTools, "tailscale_update_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      const result = (await handler({
+        serviceName: "svc:new",
+        ports: ["tcp:8443"],
+        comment: "created on first update",
+      })) as { ok: boolean };
+      assert.deepEqual(
+        calls.map((c) => c.method),
+        ["GET", "PUT"],
+      );
+      const parsed = JSON.parse(calls[1].body!);
+      assert.deepEqual(parsed, {
+        name: "svc:new",
+        ports: ["tcp:8443"],
+        comment: "created on first update",
+      });
+      assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("keeps the current ports and tags when the caller supplies only a comment", async () => {
+      // The GET-then-PUT exists so an omitted field is not cleared by the
+      // replace-all PUT.
+      const { serviceTools } = await import("./tools/services.js");
+      const calls: Array<{ method: string; body: string | undefined }> = [];
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        calls.push({ method, body: init?.body as string | undefined });
+        if (method === "GET") {
+          return mockFetchResponse(200, {
+            name: "svc:web",
+            ports: ["tcp:80"],
+            tags: ["tag:old"],
+            comment: "old",
+          });
+        }
+        return mockFetchResponse(200, {});
+      };
+      const handler = findTool(serviceTools, "tailscale_update_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      const result = (await handler({ serviceName: "svc:web", comment: "new comment" })) as { ok: boolean };
+      assert.deepEqual(
+        calls.map((c) => c.method),
+        ["GET", "PUT"],
+      );
+      const parsed = JSON.parse(calls[1].body!);
+      assert.deepEqual(parsed, {
+        name: "svc:web",
+        ports: ["tcp:80"],
+        tags: ["tag:old"],
+        comment: "new comment",
+      });
+      assert.ok(result.ok, `expected ok, got: ${JSON.stringify(result)}`);
+    });
+
+    it("returns the GET error envelope and sends no PUT when the read fails", async () => {
+      const { serviceTools } = await import("./tools/services.js");
+      const methods: string[] = [];
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        methods.push(init?.method ?? "GET");
+        return mockFetchResponse(500, { message: "service read boom" });
+      };
+      const handler = findTool(serviceTools, "tailscale_update_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      const result = (await handler({ serviceName: "svc:web", comment: "new comment" })) as {
+        ok: boolean;
+        status: number;
+        error?: string;
+      };
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 500);
+      assert.match(result.error ?? "", /service read boom/);
+      assert.deepEqual(methods, ["GET"], "no PUT may be sent when the read failed");
+    });
+
+    it("propagates a PUT failure after a successful GET instead of reporting success", async () => {
+      // A successful read followed by a failed write must surface the WRITE's
+      // envelope; returning the GET's ok would report a change that never landed.
+      const { serviceTools } = await import("./tools/services.js");
+      const calls: Array<{ method: string; body: string | undefined }> = [];
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        calls.push({ method, body: init?.body as string | undefined });
+        if (method === "GET") {
+          return mockFetchResponse(200, {
+            name: "svc:web",
+            ports: ["tcp:80"],
+            tags: ["tag:old"],
+            comment: "old",
+          });
+        }
+        return mockFetchResponse(500, { message: "service write boom" });
+      };
+      const handler = findTool(serviceTools, "tailscale_update_service").handler as (
+        input: Record<string, unknown>,
+      ) => Promise<unknown>;
+      const result = (await handler({ serviceName: "svc:web", comment: "new comment" })) as {
+        ok: boolean;
+        status: number;
+        error?: string;
+      };
+      assert.deepEqual(
+        calls.map((c) => c.method),
+        ["GET", "PUT"],
+      );
+      // The PUT body still carried the merged fields, so the failure is the
+      // write's, not a malformed body built from the read.
+      const parsed = JSON.parse(calls[1].body!);
+      assert.deepEqual(parsed, {
+        name: "svc:web",
+        ports: ["tcp:80"],
+        tags: ["tag:old"],
+        comment: "new comment",
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 500);
+      assert.match(result.error ?? "", /service write boom/);
     });
 
     it("should reject when no updatable fields are provided", async () => {

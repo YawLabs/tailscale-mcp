@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiDelete, apiGet, apiPatch, apiPost, encPath, getTailnet } from "../api.js";
+import { apiDelete, apiGet, apiPatch, apiPost, encPath, tailnetSegment } from "../api.js";
 import { parseGroupList } from "../filter.js";
 
 // Static snapshot of Tailscale's webhook event-type catalog. New event types
@@ -147,7 +147,7 @@ export const webhookTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/webhooks`);
+      return apiGet(`/tailnet/${tailnetSegment()}/webhooks`);
     },
   },
   {
@@ -174,7 +174,8 @@ export const webhookTools = [
     annotations: {
       title: "Create webhook",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Returns the signing secret once; it cannot be retrieved again.
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: true,
     },
@@ -203,7 +204,7 @@ export const webhookTools = [
       // unconditional key would put a "" on the wire for every create that left
       // the field out -- the Go client sends that, but nothing documents it.
       if (input.providerType !== undefined) body.providerType = input.providerType;
-      return apiPost(`/tailnet/${getTailnet()}/webhooks`, body);
+      return apiPost(`/tailnet/${tailnetSegment()}/webhooks`, body);
     },
   },
   {

@@ -1,11 +1,19 @@
 import { z } from "zod";
-import { apiGet, apiPost, getTailnet } from "../api.js";
+import { apiGet, apiPost, getTailnet, tailnetSegment } from "../api.js";
 
 // Default number of principals tailscale_diff_acl_access will preview. Each one
 // costs TWO preview calls (baseline + proposed), so this is a request-count cap
 // as much as a size cap: 25 principals is 50 requests, which is already enough
 // to matter under TAILSCALE_MAX_CONCURRENT and the per-request budget.
 const DEFAULT_PRINCIPAL_CAP = 25;
+
+// Upper bound on an ACL policy payload. Tailscale's own policy files are well
+// under this; the cap only stops an unbounded string reaching the API.
+const MAX_ACL_POLICY_CHARS = 256 * 1024;
+
+// Upper bound on an explicit `principals` list. Each principal costs two
+// preview requests, so an unbounded list is an unbounded fan-out.
+const MAX_DIFF_PRINCIPALS = 250;
 
 // Wall-clock ceiling for one tailscale_diff_acl_access call, across ALL of its
 // requests.
@@ -141,7 +149,7 @@ async function previewAccess(
   | { ok: false; error: string; status: number }
 > {
   const params = new URLSearchParams({ type: "user", previewFor: principal });
-  const res = await apiPost(`/tailnet/${getTailnet()}/acl/preview?${params}`, undefined, {
+  const res = await apiPost(`/tailnet/${tailnetSegment()}/acl/preview?${params}`, undefined, {
     rawBody: policy,
     contentType: "application/hujson",
     acceptRaw: true,
@@ -264,7 +272,7 @@ export const aclTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      const res = await apiGet(`/tailnet/${getTailnet()}/acl`, {
+      const res = await apiGet(`/tailnet/${tailnetSegment()}/acl`, {
         acceptRaw: true,
         accept: "application/hujson",
       });
@@ -317,6 +325,7 @@ export const aclTools = [
     inputSchema: z.object({
       policy: z
         .string()
+        .max(MAX_ACL_POLICY_CHARS)
         .describe(
           "The full ACL policy text. Preserve existing formatting, comments, and structure. Only modify the specific parts that need to change.",
         ),
@@ -344,7 +353,7 @@ export const aclTools = [
     // in it would store a comment naming an ETag that stops matching on this very
     // write, and diff_acl_access would compare against that decorated baseline.
     handler: async (input: { policy: string; etag: string }) => {
-      return apiPost(`/tailnet/${getTailnet()}/acl`, undefined, {
+      return apiPost(`/tailnet/${tailnetSegment()}/acl`, undefined, {
         rawBody: stripEtagFooter(input.policy),
         contentType: "application/hujson",
         ifMatch: normalizeIfMatch(input.etag),
@@ -365,10 +374,10 @@ export const aclTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      policy: z.string().describe("The full ACL policy text to validate"),
+      policy: z.string().max(MAX_ACL_POLICY_CHARS).describe("The full ACL policy text to validate"),
     }),
     handler: async (input: { policy: string }) => {
-      const res = await apiPost(`/tailnet/${getTailnet()}/acl/validate`, undefined, {
+      const res = await apiPost(`/tailnet/${tailnetSegment()}/acl/validate`, undefined, {
         rawBody: input.policy,
         contentType: "application/hujson",
         acceptRaw: true,
@@ -401,7 +410,7 @@ export const aclTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      policy: z.string().describe("The proposed ACL policy text to preview"),
+      policy: z.string().max(MAX_ACL_POLICY_CHARS).describe("The proposed ACL policy text to preview"),
       type: z
         .enum(["user", "ipport"])
         .describe("Preview type: 'user' to see rules for a user, 'ipport' to see rules for an IP"),
@@ -411,7 +420,7 @@ export const aclTools = [
     }),
     handler: async (input: { policy: string; type: "user" | "ipport"; previewFor: string }) => {
       const params = new URLSearchParams({ type: input.type, previewFor: input.previewFor });
-      return apiPost(`/tailnet/${getTailnet()}/acl/preview?${params}`, undefined, {
+      return apiPost(`/tailnet/${tailnetSegment()}/acl/preview?${params}`, undefined, {
         rawBody: input.policy,
         contentType: "application/hujson",
         acceptRaw: true,
@@ -432,9 +441,13 @@ export const aclTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      policy: z.string().describe("The proposed ACL policy text to compare against the current live policy"),
+      policy: z
+        .string()
+        .max(MAX_ACL_POLICY_CHARS)
+        .describe("The proposed ACL policy text to compare against the current live policy"),
       principals: z
         .array(z.string().trim().min(1))
+        .max(MAX_DIFF_PRINCIPALS)
         .optional()
         .describe(
           "Principals to check, as they appear in `loginName` from tailscale_list_users. That is often an email, but on a GitHub or SSO tailnet it is not (e.g. 'alice@github') -- pass the loginName verbatim rather than an address you assume. Omit to enumerate the tailnet's users automatically. Pass an explicit list to bound the request count, or to check specific users beyond the default cap: an explicit list is checked in full unless maxPrincipals is also passed.",
@@ -457,7 +470,7 @@ export const aclTools = [
       // arrives without that tool's appended ETag footer. (Comments are inert to
       // the preview endpoint either way, but the baseline should be the policy
       // as stored, not as decorated for an agent.)
-      const current = await apiGet<unknown>(`/tailnet/${getTailnet()}/acl`, {
+      const current = await apiGet<unknown>(`/tailnet/${tailnetSegment()}/acl`, {
         acceptRaw: true,
         accept: "application/hujson",
       });
@@ -486,7 +499,7 @@ export const aclTools = [
         }
         availableTotal = principals.length;
       } else {
-        const usersRes = await apiGet<{ users?: Array<Record<string, unknown>> }>(`/tailnet/${getTailnet()}/users`);
+        const usersRes = await apiGet<{ users?: Array<Record<string, unknown>> }>(`/tailnet/${tailnetSegment()}/users`);
         if (!usersRes.ok) {
           return { ok: false, error: `could not list users to diff: ${usersRes.error || `HTTP ${usersRes.status}`}` };
         }

@@ -161,10 +161,6 @@ function main() {
   console.log(`binary: ${built}`);
   console.log(`asset:  ${outAsset}`);
   console.log(`sha256: ${hex}`);
-  // Surfaced as a step output when run under GitHub Actions (GITHUB_OUTPUT).
-  if (process.env.GITHUB_OUTPUT) {
-    writeFileSync(process.env.GITHUB_OUTPUT, `asset=${assetName}\nsha256=${hex}\n`, { flag: "a" });
-  }
 }
 
 // Run only when executed directly, so a test can import the helpers above.

@@ -7,6 +7,7 @@ import { hasUsableCredentials, isOAuthInUse } from "./api.js";
 import { CliFailure, deployAcl, validateAcl } from "./cli.js";
 import { securityOptInWarning } from "./env-flag.js";
 import { filterTools, PROFILES, parseReadonlyFlag } from "./filter.js";
+import { localCliBinaryAvailable } from "./local-cli-runner.js";
 import {
   buildToolGroups,
   buildToolMeta,
@@ -204,6 +205,8 @@ if (!cliSubcommandHandled) {
     explicitTools,
     profileWouldFilter,
     toolsAllUnknown,
+    loadFilterUnresolved,
+    appliedLoadFilter,
     writeGroups,
     unknownWriteGroups,
     writeGroupsNotLoaded,
@@ -240,10 +243,11 @@ if (!cliSubcommandHandled) {
   if (unknownGroups.length > 0) {
     const validNames = Object.keys(toolGroups);
     // When every requested group was unknown, filterTools ignores TAILSCALE_TOOLS
-    // rather than starting a zero-tool server; say so explicitly so the operator
-    // understands why the full/profile tool set loaded despite their filter.
+    // as a load filter rather than starting a zero-tool server; say so explicitly
+    // so the operator understands why reads loaded despite their filter, and that
+    // the unresolved knob (loadFilterUnresolved) withheld every write.
     const fallbackNote = toolsAllUnknown
-      ? " Every requested group was unknown, so TAILSCALE_TOOLS was ignored and the default tool set was loaded instead."
+      ? " Every requested group was unknown, so TAILSCALE_TOOLS was ignored and the default read tools were loaded instead."
       : "";
     console.error(
       `@yawlabs/tailscale-mcp: TAILSCALE_TOOLS includes unknown group(s): ${unknownGroups.join(", ")}. Valid groups: ${validNames.join(", ")}.${fallbackNote}`,
@@ -317,8 +321,24 @@ if (!cliSubcommandHandled) {
     // Echoes the raw env value, not filterTools' trimmed/lowercased lookup key,
     // so the typo is recognisable next to the config line that produced it --
     // the launcher's unrecognized-runtime warning does the same.
+    // The fail-closed write consequence is NOT repeated here: the dedicated
+    // loadFilterUnresolved line below states it once, for whichever knob typo'd
+    // (and a valid TAILSCALE_TOOLS overriding the typo'd profile restores writes).
     console.error(
       `@yawlabs/tailscale-mcp: TAILSCALE_PROFILE="${process.env.TAILSCALE_PROFILE}" is not a known profile. Valid profiles: ${Object.keys(PROFILES).join(", ")}. Falling back to no profile filter.`,
+    );
+  }
+
+  // Fail-closed consequence of an unresolved load filter: name the offending knob
+  // (TAILSCALE_PROFILE when it named no preset, TAILSCALE_TOOLS when it named no
+  // known group) and say writes are withheld until it is fixed. Reads still load so
+  // the server keeps serving and can explain the problem via the catalog tool.
+  if (loadFilterUnresolved) {
+    const offending = [unknownProfile ? "TAILSCALE_PROFILE" : null, toolsAllUnknown ? "TAILSCALE_TOOLS" : null]
+      .filter(Boolean)
+      .join(" and ");
+    console.error(
+      `@yawlabs/tailscale-mcp: ${offending} did not resolve to a known value, so all write tools are withheld until it is corrected. Reads still load.`,
     );
   }
 
@@ -353,7 +373,14 @@ if (!cliSubcommandHandled) {
     readonlyMode,
     readonlyEnv: process.env.TAILSCALE_READONLY,
     localCliEnabled,
+    // Probed once at startup: the catalog's local-cli remedy names a missing
+    // install instead of sending the operator to an env var that cannot help.
+    localCliBinaryAvailable: localCliBinaryAvailable(),
     toolsIgnored: toolsAllUnknown,
+    // Passed through from filterTools rather than re-derived from raw env, so the
+    // catalog's availability answer cannot drift from what the filter decided.
+    appliedLoadFilter,
+    loadFilterUnresolved,
   });
 
   // Register all tools with annotations: the catalog first, then the filtered

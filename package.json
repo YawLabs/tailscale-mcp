@@ -51,7 +51,6 @@
     "dev": "tsc --watch",
     "start": "node dist/index.js",
     "test": "npm run build && node --test-timeout=300000 --test \"dist/**/*.test.js\"",
-    "test:ci": "npm run test",
     "test:coverage": "npm run build && node --test-timeout=300000 --experimental-test-coverage --test-coverage-exclude=\"**/*.test.js\" --test-coverage-exclude=\"**/dist/index.js\" --test \"dist/**/*.test.js\"",
     "lint": "node scripts/lint.mjs check src/ bin/ scripts/ build.mjs",
     "lint:fix": "node scripts/lint.mjs check --write src/ bin/ scripts/ build.mjs",

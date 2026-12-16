@@ -401,36 +401,56 @@ describe("server startup banner", () => {
     assert.match(stderr, /groups=devises,acl/);
   });
 
-  it("reports the fallback when EVERY TAILSCALE_TOOLS group is unknown", async () => {
+  it("withholds writes and warns when EVERY TAILSCALE_TOOLS group is unknown", async () => {
     // Distinct branch from the partial typo above: with no valid name left,
-    // filterTools ignores TAILSCALE_TOOLS outright rather than starting a
-    // zero-tool server, and index.ts appends a fallback note saying so. Only a
-    // spawn can observe that note -- filter.test.ts covers the toolsAllUnknown
-    // flag, but the message itself lives in index.ts's module body.
+    // filterTools ignores TAILSCALE_TOOLS as a load filter rather than starting a
+    // zero-tool server, and index.ts appends a fallback note saying so. The knob
+    // was set to restrict the server and did not resolve, so writes are withheld
+    // fail-closed -- the banner reports that and the read surface still loads.
     const stderr = await captureStartup({ ...API_KEY, TAILSCALE_TOOLS: "devises,acls" });
     assert.match(stderr, /TAILSCALE_TOOLS includes unknown group\(s\): devises, acls/);
     assert.match(
       stderr,
-      /Every requested group was unknown, so TAILSCALE_TOOLS was ignored and the default tool set was loaded instead\./,
+      /Every requested group was unknown, so TAILSCALE_TOOLS was ignored and the default read tools were loaded instead\./,
     );
-    // The filter was dropped, so the full default set loads. Checked against
-    // the registry rather than a second spawn -- see registryToolCount.
-    assert.equal(toolCount(stderr), registryToolCount({}));
+    // Named explicitly as the offending var, with writes withheld.
+    assert.match(stderr, /TAILSCALE_TOOLS did not resolve to a known value, so all write tools are withheld/);
+    // The banner reports the withheld writes as write=none.
+    assert.match(stderr, /write=none/);
+    // Reads load, writes do not: the surface equals the read-only surface (a
+    // second spawn with TAILSCALE_READONLY=1), and is strictly smaller than the
+    // full default (registryToolCount, no spawn needed for that bound).
+    assert.equal(
+      toolCount(stderr),
+      toolCount(await captureStartup({ ...API_KEY, TAILSCALE_READONLY: "1" })),
+      "an unresolved load filter serves exactly the read-only surface",
+    );
+    assert.ok(
+      toolCount(stderr) < registryToolCount({}),
+      "writes are withheld, so fewer tools load than the default surface",
+    );
     // ...and the banner must not advertise a filter it did not apply.
     // filterTools withholds explicitTools when it ignored them, so
     // formatBannerFilterSuffix has nothing to render.
     assert.ok(!/groups=/.test(stderr), `an ignored filter must not be reported as applied: ${JSON.stringify(stderr)}`);
-    // The profile tip DOES still fire here, and that is intended, not a leak of
-    // the "tip is redundant once the operator subset the tools" gate above:
-    // their subset was thrown away, so they really are running the full surface
-    // and "set TAILSCALE_PROFILE=core" is the correct next step.
-    assert.match(stderr, /: tip -- set TAILSCALE_PROFILE=core \(\d+ tools\)/);
   });
 
-  it("warns about an unknown profile and falls back to loading everything", async () => {
+  it("warns about an unknown profile, loads reads, and withholds writes", async () => {
     const stderr = await captureStartup({ ...API_KEY, TAILSCALE_PROFILE: "strict-mode" });
     assert.match(stderr, /TAILSCALE_PROFILE="strict-mode" is not a known profile/);
     assert.match(stderr, /Falling back to no profile filter/);
+    // One overlapping line per cause, not two: the profile warning no longer appends
+    // its own "writes are withheld" sentence; the dedicated loadFilterUnresolved line
+    // says it exactly once.
+    assert.doesNotMatch(stderr, /All write tools are withheld until it is corrected/);
+    const withheldLines = stderr.match(/did not resolve to a known value, so all write tools are withheld/g) ?? [];
+    assert.equal(
+      withheldLines.length,
+      1,
+      `expected the withheld-writes warning exactly once: ${JSON.stringify(stderr)}`,
+    );
+    assert.match(stderr, /TAILSCALE_PROFILE did not resolve to a known value, so all write tools are withheld/);
+
     // The warning echoes what was SET, not filterTools' trimmed/lowercased lookup
     // key, so the typo is recognisable next to the config line that produced it.
     const raw = await captureStartup({ ...API_KEY, TAILSCALE_PROFILE: " Strict-Mode " });
@@ -445,7 +465,15 @@ describe("server startup banner", () => {
     // Crucially, the profile warning must NOT be misattributed to TAILSCALE_TOOLS,
     // which the operator never set.
     assert.ok(!/TAILSCALE_TOOLS includes unknown/.test(stderr), "wrong env var blamed for a profile problem");
-    assert.equal(toolCount(stderr), toolCount(await captureStartup({ ...API_KEY })));
+    // The unresolved knob keeps serving reads (the read-only surface) but withholds
+    // every write, so the surface is strictly smaller than the full default.
+    assert.match(stderr, /write=none/);
+    assert.equal(
+      toolCount(stderr),
+      toolCount(await captureStartup({ ...API_KEY, TAILSCALE_READONLY: "1" })),
+      "an unresolved profile serves exactly the read-only surface",
+    );
+    assert.ok(toolCount(stderr) < toolCount(await captureStartup({ ...API_KEY })), "writes are withheld");
   });
 
   it("reports readonly mode in the banner", async () => {

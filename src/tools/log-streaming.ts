@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiDelete, apiGet, apiPost, apiPut, encPath, getTailnet } from "../api.js";
+import { apiDelete, apiGet, apiPost, apiPut, encPath, tailnetSegment } from "../api.js";
 
 export const logStreamingTools = [
   {
@@ -16,8 +16,8 @@ export const logStreamingTools = [
     inputSchema: z.object({}),
     handler: async () => {
       const [configuration, network] = await Promise.all([
-        apiGet(`/tailnet/${getTailnet()}/logging/configuration/stream`),
-        apiGet(`/tailnet/${getTailnet()}/logging/network/stream`),
+        apiGet(`/tailnet/${tailnetSegment()}/logging/configuration/stream`),
+        apiGet(`/tailnet/${tailnetSegment()}/logging/network/stream`),
       ]);
       // The spec documents a 404 on this GET as "log streaming has not been
       // configured" (or the log type is unsupported, or the caller cannot view
@@ -63,7 +63,7 @@ export const logStreamingTools = [
         .describe("The log type: 'configuration' for audit logs, 'network' for network flow logs"),
     }),
     handler: async (input: { logType: "configuration" | "network" }) => {
-      return apiGet(`/tailnet/${getTailnet()}/logging/${encPath(input.logType)}/stream`);
+      return apiGet(`/tailnet/${tailnetSegment()}/logging/${encPath(input.logType)}/stream`);
     },
   },
   {
@@ -279,7 +279,7 @@ export const logStreamingTools = [
       for (const [key, value] of Object.entries(body)) {
         if (value !== undefined) cleanBody[key] = value;
       }
-      return apiPut(`/tailnet/${getTailnet()}/logging/${encPath(logType)}/stream`, cleanBody);
+      return apiPut(`/tailnet/${tailnetSegment()}/logging/${encPath(logType)}/stream`, cleanBody);
     },
   },
   {
@@ -298,7 +298,7 @@ export const logStreamingTools = [
         .describe("The log type to stop streaming: 'configuration' or 'network'"),
     }),
     handler: async (input: { logType: "configuration" | "network" }) => {
-      return apiDelete(`/tailnet/${getTailnet()}/logging/${encPath(input.logType)}/stream`);
+      return apiDelete(`/tailnet/${tailnetSegment()}/logging/${encPath(input.logType)}/stream`);
     },
   },
   {
@@ -318,7 +318,7 @@ export const logStreamingTools = [
         .describe("The log type: 'configuration' for audit logs, 'network' for network flow logs"),
     }),
     handler: async (input: { logType: "configuration" | "network" }) => {
-      return apiGet(`/tailnet/${getTailnet()}/logging/${encPath(input.logType)}/stream/status`);
+      return apiGet(`/tailnet/${tailnetSegment()}/logging/${encPath(input.logType)}/stream/status`);
     },
   },
   {
@@ -352,7 +352,7 @@ export const logStreamingTools = [
     // input, so a `.default()` would apply there). `??` rather than `||`
     // because false is a meaningful value.
     handler: async (input?: { reusable?: boolean }) => {
-      return apiPost(`/tailnet/${getTailnet()}/aws-external-id`, { reusable: input?.reusable ?? true });
+      return apiPost(`/tailnet/${tailnetSegment()}/aws-external-id`, { reusable: input?.reusable ?? true });
     },
   },
   {
@@ -374,7 +374,7 @@ export const logStreamingTools = [
     }),
     handler: async (input: { externalId: string; roleArn: string }) => {
       return apiPost(
-        `/tailnet/${getTailnet()}/aws-external-id/${encPath(input.externalId)}/validate-aws-trust-policy`,
+        `/tailnet/${tailnetSegment()}/aws-external-id/${encPath(input.externalId)}/validate-aws-trust-policy`,
         { roleArn: input.roleArn },
       );
     },

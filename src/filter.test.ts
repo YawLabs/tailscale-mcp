@@ -81,38 +81,52 @@ describe("filterTools", () => {
     assert.deepEqual(unknownGroups, []);
   });
 
-  it("falls back to ALL tools when TAILSCALE_TOOLS lists only unknown groups", () => {
+  it("loads reads per the fallback but withholds writes when TAILSCALE_TOOLS lists only unknown groups", () => {
     // An all-unknown TAILSCALE_TOOLS (e.g. a typo'd group name) must NOT yield a
-    // zero-tool server -- it's ignored as a filter and we fall back to no-filter,
-    // while still reporting the unknown names and the toolsAllUnknown flag.
-    const { tools, unknownGroups, toolsAllUnknown, explicitTools } = filterTools(groups, {
-      tools: "nope,bad",
-      readonly: undefined,
-    });
-    assert.equal(tools.length, 5);
+    // zero-tool server -- it's ignored as a load filter and reads fall back to the
+    // default set -- but the knob was set to restrict the server and did not
+    // resolve, so writes are withheld fail-closed (as if the write grant were empty).
+    const { tools, unknownGroups, toolsAllUnknown, explicitTools, loadFilterUnresolved, writeGroups } = filterTools(
+      groups,
+      { tools: "nope,bad", readonly: undefined },
+    );
+    const names = tools.map((t) => t.name).sort();
+    assert.deepEqual(names, ["get_acl", "get_dns", "list_devices"], "reads still load, writes withheld");
     assert.deepEqual(unknownGroups, ["nope", "bad"]);
     assert.equal(toolsAllUnknown, true);
+    assert.equal(loadFilterUnresolved, true);
+    assert.deepEqual(writeGroups, [], "effective write scope is empty, rendered as configured-and-empty");
     // The ignored filter must not be surfaced as if it applied.
     assert.equal(explicitTools, undefined);
   });
 
-  it("falls back to the profile when TAILSCALE_TOOLS is all-unknown and a valid profile is set", () => {
-    // The all-unknown tools filter is ignored; the core profile then applies.
-    const { tools, toolsAllUnknown, profileGroups, explicitTools } = filterTools(groups, {
+  it("falls back to the profile's reads (writes withheld) when all TAILSCALE_TOOLS groups are unknown", () => {
+    // The all-unknown tools filter is ignored; the core profile then applies to which
+    // groups LOAD, while the unresolved knob still withholds every write.
+    const { tools, toolsAllUnknown, profileGroups, explicitTools, loadFilterUnresolved } = filterTools(groups, {
       tools: "nope,bad",
       profile: "core",
     });
-    // core includes devices,acl,dns from the fixture -> all 5 tools.
+    // core includes devices,acl,dns from the fixture -> reads only.
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["delete_device", "get_acl", "get_dns", "list_devices", "update_acl"]);
+    assert.deepEqual(names, ["get_acl", "get_dns", "list_devices"]);
     assert.equal(toolsAllUnknown, true);
+    assert.equal(loadFilterUnresolved, true);
     assert.ok(profileGroups?.includes("acl"));
     // explicitTools stays unset because the all-unknown filter was ignored.
     assert.equal(explicitTools, undefined);
   });
 
-  it("a partial typo (one valid group) still filters and does not set toolsAllUnknown", () => {
-    const { tools, unknownGroups, explicitTools, toolsAllUnknown } = filterTools(groups, {
+  it("falls back to the default reads (writes withheld) when TAILSCALE_PROFILE is unknown", () => {
+    const { tools, unknownProfile, loadFilterUnresolved, writeGroups } = filterTools(groups, { profile: "minmal" });
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["get_acl", "get_dns", "list_devices"]);
+    assert.equal(unknownProfile, "minmal");
+    assert.equal(loadFilterUnresolved, true);
+    assert.deepEqual(writeGroups, [], "a typo in the restricting knob must not open the admin surface");
+  });
+
+  it("a partial typo (one valid group) still filters normally and does NOT withhold writes", () => {
+    const { tools, unknownGroups, explicitTools, toolsAllUnknown, loadFilterUnresolved } = filterTools(groups, {
       tools: "devices,nope",
       readonly: undefined,
     });
@@ -121,6 +135,7 @@ describe("filterTools", () => {
     assert.deepEqual(unknownGroups, ["nope"]);
     assert.deepEqual(explicitTools, ["devices", "nope"]);
     assert.equal(toolsAllUnknown, undefined);
+    assert.equal(loadFilterUnresolved, undefined, "the filter resolved, so the write gate stays off");
   });
 
   it("treats TAILSCALE_TOOLS=all-whitespace as no filter instead of silently yielding zero tools", () => {
@@ -169,10 +184,11 @@ describe("filterTools", () => {
     assert.equal(tools.length, 2);
   });
 
-  it("reports unknown profile without throwing and falls back to no filter", () => {
-    const { tools, unknownProfile } = filterTools(groups, { profile: "strict-mode" });
-    assert.equal(tools.length, 5);
+  it("reports unknown profile without throwing, loads reads, and withholds writes", () => {
+    const { tools, unknownProfile, loadFilterUnresolved } = filterTools(groups, { profile: "strict-mode" });
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["get_acl", "get_dns", "list_devices"]);
     assert.equal(unknownProfile, "strict-mode");
+    assert.equal(loadFilterUnresolved, true);
   });
 
   it("treats TAILSCALE_PROFILE=whitespace-only as no filter and reports no unknown profile", () => {
@@ -195,15 +211,21 @@ describe("filterTools", () => {
   it("does not match Object.prototype property names as profiles", () => {
     // `in` walks the prototype chain — `hasOwnProperty` would resolve to a
     // function, then crash at `[...preset]`. Object.hasOwn keeps us honest.
-    const { tools, unknownProfile } = filterTools(groups, { profile: "hasOwnProperty" });
-    assert.equal(tools.length, 5);
+    const { tools, unknownProfile, loadFilterUnresolved } = filterTools(groups, { profile: "hasOwnProperty" });
+    assert.deepEqual(
+      tools.map((t) => t.name).sort(),
+      ["get_acl", "get_dns", "list_devices"],
+      "reads fall back, writes withheld",
+    );
     assert.equal(unknownProfile, "hasownproperty");
+    assert.equal(loadFilterUnresolved, true);
   });
 
   it("does not silently accept Object.prototype.toString as a profile", () => {
-    const { tools, unknownProfile } = filterTools(groups, { profile: "toString" });
-    assert.equal(tools.length, 5);
+    const { tools, unknownProfile, loadFilterUnresolved } = filterTools(groups, { profile: "toString" });
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["get_acl", "get_dns", "list_devices"]);
     assert.equal(unknownProfile, "tostring");
+    assert.equal(loadFilterUnresolved, true);
   });
 
   it("TAILSCALE_TOOLS overrides TAILSCALE_PROFILE when both set", () => {
@@ -328,19 +350,46 @@ describe("filterTools", () => {
   });
 
   it("reports profile drift when an all-unknown TAILSCALE_TOOLS falls back to the profile", () => {
-    // The all-unknown TOOLS filter is ignored, so the profile DOES apply --
-    // meaning its unregistered groups are now load-bearing and must surface.
-    const { unknownGroups, unknownProfileGroups, toolsAllUnknown } = filterTools(groups, {
+    // The all-unknown TOOLS filter is ignored as a load filter, so the profile DOES
+    // apply to which groups load -- meaning its unregistered groups are now
+    // load-bearing and must surface. The unresolved knob still withholds writes.
+    const { unknownGroups, unknownProfileGroups, toolsAllUnknown, loadFilterUnresolved } = filterTools(groups, {
       profile: "minimal",
       tools: "nope,bad",
     });
     assert.equal(toolsAllUnknown, true);
+    assert.equal(loadFilterUnresolved, true);
     assert.deepEqual(unknownGroups, ["nope", "bad"], "the typos are still named");
     assert.deepEqual(
       unknownProfileGroups?.slice().sort(),
       ["audit", "status"],
       "and the now-active profile is checked",
     );
+  });
+
+  // --- appliedLoadFilter: which load filter actually ran ---
+  it("reports appliedLoadFilter=tools when TAILSCALE_TOOLS actually filtered", () => {
+    assert.equal(filterTools(groups, { tools: "acl" }).appliedLoadFilter, "tools");
+    // A partial typo still filters on the valid names.
+    assert.equal(filterTools(groups, { tools: "devices,nope" }).appliedLoadFilter, "tools");
+    // tools wins over a profile.
+    assert.equal(filterTools(groups, { profile: "core", tools: "acl" }).appliedLoadFilter, "tools");
+  });
+
+  it("reports appliedLoadFilter=profile when a substantive profile applied", () => {
+    assert.equal(filterTools(groups, { profile: "minimal" }).appliedLoadFilter, "profile");
+    // The profile applied only because the all-unknown TOOLS was ignored.
+    assert.equal(filterTools(groups, { profile: "minimal", tools: "nope,bad" }).appliedLoadFilter, "profile");
+  });
+
+  it("reports appliedLoadFilter=null when nothing filtered", () => {
+    assert.equal(filterTools(groups, {}).appliedLoadFilter, null);
+    assert.equal(filterTools(groups, { profile: "full" }).appliedLoadFilter, null);
+    assert.equal(filterTools(groups, { profile: "strict-mode" }).appliedLoadFilter, null);
+    assert.equal(filterTools(groups, { tools: "nope,bad" }).appliedLoadFilter, null);
+    // Whitespace/comma-only values parse as unset, so they filtered nothing.
+    assert.equal(filterTools(groups, { tools: "  " }).appliedLoadFilter, null);
+    assert.equal(filterTools(groups, { profile: "   " }).appliedLoadFilter, null);
   });
 
   it("exposes PROFILES as a public constant", () => {
@@ -563,5 +612,99 @@ describe("TAILSCALE_WRITE_GROUPS composition gaps", () => {
     // about the sort. Leading with `devices` is what makes the sort observable.
     const r = filterTools(groups, { writeGroups: "devices,acl,devices" });
     assert.deepEqual(r.writeGroups, ["acl", "devices"], "deduped AND sorted, not insertion order");
+  });
+
+  it("withholds every write when the load filter is unresolved, even with a valid grant", () => {
+    // The unresolved load filter forces an empty write scope, so a valid grant
+    // cannot reopen writes while the load knob is broken.
+    for (const opts of [
+      { profile: "minmal", writeGroups: "devices" },
+      { tools: "devises", writeGroups: "devices" },
+      { profile: "minmal", writeGroups: "devices,acl" },
+    ]) {
+      const r = filterTools(groups, opts);
+      assert.equal(r.loadFilterUnresolved, true, JSON.stringify(opts));
+      assert.deepEqual(
+        r.tools.filter((t) => t.annotations.readOnlyHint !== true),
+        [],
+        `no write may survive an unresolved load filter: ${JSON.stringify(opts)}`,
+      );
+      assert.deepEqual(r.writeGroups, [], "effective write scope is empty");
+    }
+  });
+
+  it("does not blame writeGroupsNotLoaded when the load filter is unresolved, but still names readonly overriding a grant", () => {
+    // The unresolved load filter explains the empty scope, so no grant blame. Under
+    // TAILSCALE_READONLY a configured non-empty grant WAS voided by readonly, so the
+    // banner must say `readonly (TAILSCALE_WRITE_GROUPS ignored)` -- the operator set
+    // both knobs and needs to see which one voided the grant.
+    const r = filterTools(groups, { profile: "minmal", writeGroups: "devices", readonly: "1" });
+    assert.equal(r.loadFilterUnresolved, true);
+    assert.deepEqual(r.writeGroups, []);
+    assert.equal(r.writeGroupsNotLoaded, undefined, "no grant blame -- the load filter is the cause");
+    assert.equal(r.writeGroupsOverriddenByReadonly, true, "readonly voided a configured grant");
+    // An all-typo grant was void anyway, so readonly earns no blame even here.
+    const typo = filterTools(groups, { profile: "minmal", writeGroups: "devises", readonly: "1" });
+    assert.equal(typo.writeGroupsOverriddenByReadonly, undefined);
+    // No readonly, or no grant: nothing for readonly to have overridden.
+    assert.equal(
+      filterTools(groups, { profile: "minmal", writeGroups: "devices" }).writeGroupsOverriddenByReadonly,
+      undefined,
+    );
+    assert.equal(filterTools(groups, { profile: "minmal", readonly: "1" }).writeGroupsOverriddenByReadonly, undefined);
+  });
+
+  it("still reports unknownWriteGroups when the load filter is unresolved", () => {
+    // Provenance reporting stays as it was even though the grant is forced empty.
+    const r = filterTools(groups, { profile: "minmal", writeGroups: "devises" });
+    assert.deepEqual(r.unknownWriteGroups, ["devises"]);
+    assert.deepEqual(r.writeGroups, []);
+  });
+});
+
+describe("loadFilterUnresolved", () => {
+  it("is absent when the load filter resolved or was never set", () => {
+    assert.equal(filterTools(groups, {}).loadFilterUnresolved, undefined);
+    assert.equal(filterTools(groups, { tools: "devices" }).loadFilterUnresolved, undefined);
+    assert.equal(filterTools(groups, { profile: "minimal" }).loadFilterUnresolved, undefined);
+    assert.equal(filterTools(groups, { profile: "full" }).loadFilterUnresolved, undefined);
+    // Whitespace-only values parse as unset, not as unresolved.
+    assert.equal(filterTools(groups, { tools: "   " }).loadFilterUnresolved, undefined);
+    assert.equal(filterTools(groups, { profile: "   " }).loadFilterUnresolved, undefined);
+    // A partial typo still filtered on the valid name, so it resolved.
+    assert.equal(filterTools(groups, { tools: "devices,nope" }).loadFilterUnresolved, undefined);
+  });
+
+  it("is set when the profile is unknown or ALL of TAILSCALE_TOOLS is unknown", () => {
+    assert.equal(filterTools(groups, { profile: "minmal" }).loadFilterUnresolved, true);
+    assert.equal(filterTools(groups, { tools: "devises" }).loadFilterUnresolved, true);
+    assert.equal(filterTools(groups, { profile: "strict-mode" }).loadFilterUnresolved, true);
+  });
+
+  it("is NOT set when a typo'd profile is overridden by a valid TAILSCALE_TOOLS, and writes are allowed", () => {
+    // README: TAILSCALE_TOOLS overrides TAILSCALE_PROFILE. The typo'd profile never
+    // filtered anything -- TOOLS did, and it resolved -- so withholding every write
+    // would blame a knob that had no effect on the applied load filter.
+    const r = filterTools(groups, { profile: "minmal", tools: "devices" });
+    assert.equal(r.loadFilterUnresolved, undefined);
+    assert.equal(r.appliedLoadFilter, "tools");
+    assert.deepEqual(r.explicitTools, ["devices"]);
+    assert.deepEqual(
+      r.tools.map((t) => t.name).sort(),
+      ["delete_device", "list_devices"],
+      "writes in the granted group stay served",
+    );
+    // The typo is still reported so the operator can fix it; it just does not gate writes.
+    assert.equal(r.unknownProfile, "minmal");
+    assert.equal(r.writeGroups, undefined, "no write gate applied");
+  });
+
+  it("keeps reads loading while withholding writes", () => {
+    const r = filterTools(groups, { profile: "minmal" });
+    assert.deepEqual(
+      r.tools.map((t) => t.name).sort(),
+      ["get_acl", "get_dns", "list_devices"],
+      "reads still load -- the server keeps serving and can explain the problem",
+    );
   });
 });

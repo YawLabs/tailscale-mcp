@@ -52,11 +52,31 @@ export interface CatalogState {
   readonlyMode: boolean;
   localCliEnabled: boolean;
   /**
+   * Whether a `tailscale` binary exists on this machine (local-cli-runner's
+   * localCliBinaryAvailable). Optional: absent/undefined means UNKNOWN and is
+   * treated as available, so the remedy keeps its plain wording when the caller
+   * has not probed.
+   */
+  localCliBinaryAvailable?: boolean;
+  /**
    * filterTools' `toolsAllUnknown`: TAILSCALE_TOOLS named no known group, so it was
    * IGNORED and the profile (or no filter) applied. Passed through rather than
    * re-derived, so the remedy cannot blame a knob the filter never used.
    */
   toolsIgnored?: boolean;
+  /**
+   * filterTools' `appliedLoadFilter`: which load filter actually applied. Passed
+   * through so the catalog cannot disagree with what filterTools decided. Optional
+   * -- when absent, appliedLoadFilter() falls back to re-deriving the same rules
+   * from the raw env fields above (kept for fixtures/callers that predate it).
+   */
+  appliedLoadFilter?: "tools" | "profile" | null;
+  /**
+   * filterTools' `loadFilterUnresolved`: the load filter knob was set but named no
+   * known profile/group, so writes were withheld fail-closed while reads still load.
+   * Optional: absent means "resolved" (the pre-existing behavior).
+   */
+  loadFilterUnresolved?: boolean;
   /** Raw TAILSCALE_READONLY, so the catalog echoes the value the operator typed. */
   readonlyEnv?: string;
 }
@@ -83,8 +103,13 @@ interface GroupReport {
  * comma-only one, an unknown profile and `full` all filter nothing. Used only to
  * phrase remedies and label `activeFilters`; availability still comes from
  * `registeredNames`.
+ *
+ * Prefers `state.appliedLoadFilter` (filterTools' own answer, passed by index.ts);
+ * falls back to the raw-env re-derivation above only when that field is absent, so
+ * callers that predate it keep working.
  */
 function appliedLoadFilter(state: CatalogState): "tools" | "profile" | null {
+  if (state.appliedLoadFilter !== undefined) return state.appliedLoadFilter;
   if (parseGroupList(state.toolsEnv) && !state.toolsIgnored) return "tools";
   const key = state.profileEnv?.trim().toLowerCase();
   if (key && Object.hasOwn(PROFILES, key) && (PROFILES[key] as readonly string[]).length > 0) return "profile";
@@ -115,6 +140,17 @@ function explainNotLoaded(group: string, state: CatalogState): { reason: string;
     // profile would still leave the group out once it registers, and the promise
     // here is the exact change, not the first of two rounds.
     const alsoFilter = loadFilterExcludes(group, state) ? `, and ${loadFilterRemedy(group, state)}` : "";
+    // A machine with no tailscale binary registers nothing even with the opt-in
+    // set, so an operator sent only to the env var would come back with the same
+    // empty group. Say the install is missing when the caller actually probed
+    // (undefined = unknown, treated as available).
+    if (state.localCliBinaryAvailable === false) {
+      return {
+        reason:
+          "the local-CLI group is opt-in and is not enabled in this process; the `tailscale` CLI was not found on this machine either",
+        toEnable: `install Tailscale (tailscale CLI not found), then set TAILSCALE_LOCAL_CLI=1${alsoFilter}`,
+      };
+    }
     return {
       reason: "the local-CLI group is opt-in and is not enabled in this process",
       toEnable: `set TAILSCALE_LOCAL_CLI=1${alsoFilter}`,
@@ -160,6 +196,24 @@ function explainNotLoaded(group: string, state: CatalogState): { reason: string;
 
 /** Why a loaded group's writes are withheld, and what would restore them. */
 function explainWritesWithheld(group: string, state: CatalogState): { reason: string; toEnable: string } {
+  // The unresolved load filter comes FIRST: filterTools forces the effective write
+  // scope empty, so unsetting TAILSCALE_READONLY would not restore writes while the
+  // load knob is still broken. Point the operator at the operative cause; readonly
+  // is only the answer once the load filter resolved.
+  if (state.loadFilterUnresolved) {
+    const profileKey = state.profileEnv?.trim().toLowerCase() ?? "";
+    const badProfile = !!profileKey && !Object.hasOwn(PROFILES, profileKey);
+    const badTools = !!state.toolsIgnored;
+    const offending = [badProfile ? "TAILSCALE_PROFILE" : null, badTools ? "TAILSCALE_TOOLS" : null].filter(Boolean);
+    const knob = offending.length > 0 ? offending.join(" and ") : "the load filter";
+    const fixes: string[] = [];
+    if (badProfile) fixes.push(`set TAILSCALE_PROFILE to one of: ${Object.keys(PROFILES).join(", ")}`);
+    if (badTools) fixes.push("set TAILSCALE_TOOLS to known group names (or unset it)");
+    return {
+      reason: `${knob} did not resolve to a known value, so writes are withheld until it is corrected`,
+      toEnable: fixes.length > 0 ? fixes.join(", or ") : "correct the load filter environment variable",
+    };
+  }
   if (state.readonlyMode) {
     return {
       reason: "TAILSCALE_READONLY is enabled, so no group serves writes",
@@ -226,9 +280,25 @@ export function buildGroupReports(state: CatalogState): GroupReport[] {
   return reports;
 }
 
+/** The catalog tool's own name; also the one tool outside fullRegistry. */
+export const CATALOG_TOOL_NAME = "tailscale_tool_groups";
+
 /** Diagnose one specific tool name. */
 export function explainTool(toolName: string, state: CatalogState) {
   const query = toolName.trim();
+  // The catalog itself lives outside fullRegistry (see the header note), so the
+  // scan below would report it nonexistent. It is always registered, so answer
+  // for it directly rather than letting the one tool that explains availability
+  // deny its own.
+  if (query === CATALOG_TOOL_NAME) {
+    return {
+      tool: query,
+      available: true,
+      group: "(catalog)",
+      kind: "read" as const,
+      reason: "this tool is registered and callable right now",
+    };
+  }
   for (const [group, tools] of Object.entries(state.fullRegistry)) {
     const tool = tools.find((t) => t.name === query);
     if (!tool) continue;
@@ -292,7 +362,7 @@ export type MetaTool = {
 export function buildMetaTools(state: CatalogState): ReadonlyArray<MetaTool> {
   return [
     {
-      name: "tailscale_tool_groups",
+      name: CATALOG_TOOL_NAME,
       description:
         "Explain which of this server's tools are available and why. Call this FIRST when a Tailscale tool you expected is missing, instead of assuming the capability does not exist -- tools can be withheld by configuration, and the fix is usually one environment variable. " +
         "Pass `toolName` to ask about one specific tool (its full registered name, as tools/list shows it): the answer distinguishes 'no such tool exists' -- where you should find another approach -- from 'it exists but its group is not loaded' and 'it exists and loaded but writes are withheld there', both of which the operator can enable and neither of which you should work around. " +

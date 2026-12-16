@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiDelete, apiGet, apiPost, apiPut, DEVICE_ID_HINT, encPath, getTailnet, validateTags } from "../api.js";
+import { apiDelete, apiGet, apiPost, apiPut, DEVICE_ID_HINT, encPath, tailnetSegment, validateTags } from "../api.js";
 
 // Tailscale Services live under the `vip-services` path for the collection and
 // item CRUD (the Go client's ServicesResource and the Terraform provider's
@@ -28,7 +28,7 @@ export const serviceTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/vip-services`);
+      return apiGet(`/tailnet/${tailnetSegment()}/vip-services`);
     },
   },
   {
@@ -46,7 +46,7 @@ export const serviceTools = [
       serviceName: z.string().trim().min(1).describe("The service name"),
     }),
     handler: async (input: { serviceName: string }) => {
-      return apiGet(`/tailnet/${getTailnet()}/vip-services/${encPath(input.serviceName)}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/vip-services/${encPath(input.serviceName)}`);
     },
   },
   {
@@ -74,17 +74,18 @@ export const serviceTools = [
       const body: Record<string, unknown> = { name: input.serviceName, ports: input.ports };
       if (input.comment !== undefined) body.comment = input.comment;
       if (input.tags !== undefined) body.tags = input.tags;
-      return apiPut(`/tailnet/${getTailnet()}/vip-services/${encPath(input.serviceName)}`, body);
+      return apiPut(`/tailnet/${tailnetSegment()}/vip-services/${encPath(input.serviceName)}`, body);
     },
   },
   {
     name: "tailscale_update_service",
     description:
-      "Update a Tailscale Service's configuration. The API's PUT is create-or-update and replaces the service's ports, tags and comment with what is sent, so read the service first and pass every field you want kept. Ports are strings like 'tcp:443'; tcp is the only supported protocol.",
+      "Update a Tailscale Service's configuration. Reads the current service and applies the provided fields on top of it, so fields you omit are kept (no data loss). A 404 on that read means the service does not exist yet: the PUT is create-or-update, so the call then creates the service from the fields provided. Any other failed read aborts without writing. Ports are strings like 'tcp:443'; tcp is the only supported protocol.",
     annotations: {
       title: "Update service",
       readOnlyHint: false,
-      // PUT is a replace: omitted ports, tags or comment are cleared.
+      // Sends a full replace body; the read-merge keeps omitted fields but the
+      // supplied ones overwrite the service's current config.
       destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
@@ -108,7 +109,26 @@ export const serviceTools = [
       if (Object.keys(cleanBody).length === 0) {
         throw new Error("No fields to update. Provide at least one of: ports, comment, tags.");
       }
-      return apiPut(`/tailnet/${getTailnet()}/vip-services/${encPath(serviceName)}`, cleanBody);
+      // The API's PUT is a replace, so a sparse body would clear whatever it
+      // omits. Read the current service and PUT the merged whole back. A 404 on
+      // the read means the service does not exist yet -- the PUT is create-or-update,
+      // so create it from what the caller supplied. Any OTHER failed read returns
+      // its envelope unchanged rather than risking a partial write.
+      const path = `/tailnet/${tailnetSegment()}/vip-services/${encPath(serviceName)}`;
+      const current = await apiGet(path);
+      if (!current.ok && current.status !== 404) return current;
+      const merged: Record<string, unknown> = {};
+      if (current.ok) {
+        const currentService = current.data as Record<string, unknown> | undefined;
+        for (const field of ["name", "ports", "tags", "comment"] as const) {
+          if (currentService?.[field] !== undefined) merged[field] = currentService[field];
+        }
+      }
+      merged.name = serviceName;
+      for (const [key, value] of Object.entries(cleanBody)) {
+        merged[key] = value;
+      }
+      return apiPut(path, merged);
     },
   },
   {
@@ -129,7 +149,7 @@ export const serviceTools = [
       serviceName: z.string().trim().min(1).describe("The service name to delete"),
     }),
     handler: async (input: { serviceName: string }) => {
-      return apiDelete(`/tailnet/${getTailnet()}/vip-services/${encPath(input.serviceName)}`);
+      return apiDelete(`/tailnet/${tailnetSegment()}/vip-services/${encPath(input.serviceName)}`);
     },
   },
   {
@@ -146,7 +166,7 @@ export const serviceTools = [
       serviceName: z.string().trim().min(1).describe("The service name"),
     }),
     handler: async (input: { serviceName: string }) => {
-      return apiGet(`/tailnet/${getTailnet()}/services/${encPath(input.serviceName)}/devices`);
+      return apiGet(`/tailnet/${tailnetSegment()}/services/${encPath(input.serviceName)}/devices`);
     },
   },
   {
@@ -165,7 +185,7 @@ export const serviceTools = [
     }),
     handler: async (input: { serviceName: string; deviceId: string }) => {
       return apiGet(
-        `/tailnet/${getTailnet()}/services/${encPath(input.serviceName)}/device/${encPath(input.deviceId)}/approved`,
+        `/tailnet/${tailnetSegment()}/services/${encPath(input.serviceName)}/device/${encPath(input.deviceId)}/approved`,
       );
     },
   },
@@ -175,7 +195,9 @@ export const serviceTools = [
     annotations: {
       title: "Set service device approval",
       readOnlyHint: false,
-      destructiveHint: false,
+      // approved:false takes the service offline for that device. Reversible via
+      // approved:true, so it stays off FORCED_APPROVAL_TOOLS.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },
@@ -186,7 +208,7 @@ export const serviceTools = [
     }),
     handler: async (input: { serviceName: string; deviceId: string; approved: boolean }) => {
       return apiPost(
-        `/tailnet/${getTailnet()}/services/${encPath(input.serviceName)}/device/${encPath(input.deviceId)}/approved`,
+        `/tailnet/${tailnetSegment()}/services/${encPath(input.serviceName)}/device/${encPath(input.deviceId)}/approved`,
         { approved: input.approved },
       );
     },

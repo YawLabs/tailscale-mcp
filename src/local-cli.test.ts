@@ -6,15 +6,29 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 // Module-loaded import (vs the dynamic import pattern used in handlers.test.ts
 // for the fetch-based tools): the local-cli runner is self-contained and
 // doesn't read env at module-load time, so a single import is fine.
-import { __localCliInternals, __setExecFileForTests, runTailscaleCli } from "./local-cli-runner.js";
+import {
+  __localCliInternals,
+  __setExecFileForTests,
+  localCliBinaryAvailable,
+  runTailscaleCli,
+} from "./local-cli-runner.js";
+import { runWithRequestSignal } from "./request-context.js";
 import { localCliTools } from "./tools/local-cli.js";
 
 // Minimal execFile signature shape: (file, args, options, callback).
 // We only ever use this 4-arg overload from the runner.
+type ExecFileOptionsShape = {
+  timeout?: number;
+  maxBuffer?: number;
+  windowsHide?: boolean;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+};
+
 type ExecFileSpy = (
   file: string,
   args: readonly string[],
-  options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean },
+  options: ExecFileOptionsShape,
   callback: (
     // `code` includes null on purpose: a timeout kill really does arrive with
     // code null (probed against Node 22), and NodeJS.ErrnoException's
@@ -29,7 +43,7 @@ type ExecFileSpy = (
 interface CapturedCall {
   file: string;
   args: readonly string[];
-  options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean };
+  options: ExecFileOptionsShape;
 }
 
 function findToolByName<T extends { name: string }>(tools: ReadonlyArray<T>, name: string): T {
@@ -288,7 +302,7 @@ describe("Local CLI runner (runTailscaleCli)", () => {
   it("a call waiting for a slot times out instead of hanging behind stuck spawns", async () => {
     // Four spawns that never call back hold every slot. A fifth call used to
     // wait in the queue forever; it must instead resolve ok:false with kind
-    // "timeout" after its own budget (short here) plus the 1s grace, and a
+    // "queue-timeout" after its own budget (short here) plus the 1s grace, and a
     // later call must still get through once a slot is freed.
     const stuck: Array<() => void> = [];
     let spawns = 0;
@@ -303,7 +317,7 @@ describe("Local CLI runner (runTailscaleCli)", () => {
       const firstFour = Array.from({ length: 4 }, () => runTailscaleCli(["status"], { timeoutMs: 50 }));
       const fifth = await runTailscaleCli(["status"], { timeoutMs: 50 });
       assert.equal(fifth.ok, false);
-      assert.equal(fifth.kind, "timeout");
+      assert.equal(fifth.kind, "queue-timeout");
       assert.match(fifth.error ?? "", /waited \d+ms for a local-CLI concurrency slot/);
       // The timed-out waiter must be out of the queue: a sixth call queued now
       // has to receive the slot the first freed spawn hands over, rather than
@@ -319,6 +333,132 @@ describe("Local CLI runner (runTailscaleCli)", () => {
       assert.ok(
         results.every((r) => r.ok),
         "the four stuck-then-released calls complete normally",
+      );
+    } finally {
+      for (const release of stuck.splice(0)) release();
+    }
+  });
+
+  it("returns the cancelled envelope without spawning when the call is already aborted", async () => {
+    let spawns = 0;
+    installFakeExec((_file, _args, _options, cb) => {
+      spawns++;
+      setImmediate(() => cb(null, "ok\n", ""));
+    });
+    const controller = new AbortController();
+    controller.abort();
+    const viaOption = await runTailscaleCli(["status"], { signal: controller.signal });
+    assert.equal(viaOption.ok, false);
+    assert.equal(viaOption.kind, "cancelled");
+    assert.equal(viaOption.error, "Request cancelled by the client.");
+    // The request-context fallback: no explicit option, signal in scope.
+    const viaContext = await runWithRequestSignal(controller.signal, () => runTailscaleCli(["status"]));
+    assert.equal(viaContext.ok, false);
+    assert.equal(viaContext.kind, "cancelled");
+    assert.equal(spawns, 0, "a cancelled call must never reach execFile");
+  });
+
+  it("passes the signal to execFile and reports cancellation when the child is killed by it", async () => {
+    let seenSignal: AbortSignal | undefined;
+    installFakeExec((_file, _args, options, cb) => {
+      seenSignal = options.signal;
+      // What execFile does on abort: kills the child (killed: true) and calls
+      // back with an AbortError.
+      options.signal?.addEventListener("abort", () => {
+        const err = Object.assign(new Error("The operation was aborted"), {
+          name: "AbortError",
+          code: "ABORT_ERR",
+          killed: true,
+        });
+        cb(err, "", "");
+      });
+    });
+    const controller = new AbortController();
+    const pending = runWithRequestSignal(controller.signal, () => runTailscaleCli(["status"]));
+    // Let the runner acquire its slot and reach execFile before aborting.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(seenSignal, "the runner must hand its signal to execFile");
+    assert.equal(seenSignal, controller.signal, "the request signal reaches execFile unchanged");
+    controller.abort();
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(res.kind, "cancelled", "a client abort must not be reported as a timeout");
+    assert.equal(res.error, "Request cancelled by the client.");
+    assert.ok(!/timed out/.test(res.error ?? ""));
+  });
+
+  it("stops waiting for a slot when the request is cancelled, and leaks no slot", async () => {
+    // Four spawns that never call back hold every slot. A fifth call queued
+    // behind them is cancelled -- its queue wait must end at once (not at the
+    // 6s budget), and the slots the first four still hold must remain theirs.
+    const stuck: Array<() => void> = [];
+    installFakeExec((_file, _args, _options, cb) => {
+      stuck.push(() => cb(null, "ok\n", ""));
+    });
+    try {
+      const firstFour = Array.from({ length: 4 }, () => runTailscaleCli(["status"], { timeoutMs: 50 }));
+      // Let the four take their slots before queueing the fifth.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      const fifth = runTailscaleCli(["status"], { timeoutMs: 60_000, signal: controller.signal });
+      controller.abort();
+      const res = await fifth;
+      const elapsed = Date.now() - startedAt;
+      assert.equal(res.ok, false);
+      assert.equal(res.kind, "cancelled");
+      assert.ok(elapsed < 1000, `a cancelled queue wait must end promptly, took ${elapsed}ms`);
+      // No slot was taken by the cancelled waiter: only the four held spawns
+      // remain, and each completes once released.
+      for (const release of stuck.splice(0)) release();
+      const results = await Promise.all(firstFour);
+      assert.ok(
+        results.every((r) => r.ok),
+        "the four held spawns complete normally after a cancelled waiter left the queue",
+      );
+    } finally {
+      for (const release of stuck.splice(0)) release();
+    }
+  });
+
+  it("a slot granted to an aborted queued waiter is handed back, not leaked", async () => {
+    // Four stuck spawns hold every slot. A fifth waiter is queued and then
+    // aborted; if the slot it was queued for were handed to it anyway (or
+    // dropped on the floor), the next caller would sit behind a full queue
+    // though only three spawns are really running. Releasing one holder must
+    // make the freed slot available to a fresh call at once.
+    const stuck: Array<() => void> = [];
+    let spawns = 0;
+    installFakeExec((_file, _args, _options, cb) => {
+      spawns++;
+      // The first four (the holders) stay stuck; the fresh call completes.
+      if (spawns <= 4) stuck.push(() => cb(null, "ok\n", ""));
+      else setImmediate(() => cb(null, "ok\n", ""));
+    });
+    try {
+      const firstFour = Array.from({ length: 4 }, () => runTailscaleCli(["status"], { timeoutMs: 50 }));
+      // Let the four take their slots before queueing the fifth.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const controller = new AbortController();
+      const fifth = runTailscaleCli(["status"], { timeoutMs: 60_000, signal: controller.signal });
+      // Let the fifth reach the queue, then cancel it.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort();
+      const cancelledRes = await fifth;
+      assert.equal(cancelledRes.ok, false);
+      assert.equal(cancelledRes.kind, "cancelled");
+      assert.equal(spawns, 4, "the aborted waiter must never spawn");
+      // Free one slot, then immediately compete for it with a short timeout.
+      stuck.shift()?.();
+      const sixth = await runTailscaleCli(["status"], { timeoutMs: 500 });
+      assert.equal(sixth.ok, true, `the freed slot must be available at once, got: ${sixth.error}`);
+      assert.equal(spawns, 5, "the fresh call must reach execFile");
+      // Free the remaining holders so the suite is not left with a full queue.
+      for (const release of stuck.splice(0)) release();
+      const results = await Promise.all(firstFour);
+      assert.ok(
+        results.every((r) => r.ok),
+        "the four held spawns still complete normally",
       );
     } finally {
       for (const release of stuck.splice(0)) release();
@@ -374,6 +514,37 @@ describe("Local CLI runner (runTailscaleCli)", () => {
     });
     await runTailscaleCli(["status"], { timeoutMs: 7500 });
     assert.equal(captured?.options.timeout, 7500);
+  });
+
+  it("drops every TAILSCALE_* variable from the child environment", async () => {
+    // The child inherited process.env whole, so TAILSCALE_API_KEY and
+    // TAILSCALE_OAUTH_CLIENT_SECRET -- tailnet-admin credentials -- reached a
+    // diagnostic subprocess that has no use for them. Set both here so the
+    // assertion is not vacuous, plus a third TAILSCALE_* variable that must
+    // also be dropped.
+    process.env.TAILSCALE_API_KEY = "tskey-api-test-secret";
+    process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "oauth-test-secret";
+    process.env.TAILSCALE_LOCAL_CLI_PROBE_KEEP = "keep-me";
+    installFakeExec((file, args, options, cb) => {
+      captured = { file, args, options };
+      setImmediate(() => cb(null, "ok", ""));
+    });
+    await runTailscaleCli(["version"]);
+    const env = captured?.options.env;
+    assert.ok(env, "execFile must receive an explicit env");
+    assert.equal(env.TAILSCALE_API_KEY, undefined);
+    assert.equal(env.TAILSCALE_OAUTH_CLIENT_SECRET, undefined);
+    assert.equal(env.TAILSCALE_LOCAL_CLI_PROBE_KEEP, undefined, "no TAILSCALE_* variable may reach the child");
+    assert.ok(
+      Object.keys(env).every((k) => !k.toUpperCase().startsWith("TAILSCALE_")),
+      `no TAILSCALE_* key may reach the child, got: ${Object.keys(env).join(", ")}`,
+    );
+    // PATH must survive or the binary cannot start. Looked up by the key's own
+    // spelling: on Windows the environment block says "Path", and the child env
+    // is a plain object, so a bare env.PATH would miss it.
+    const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH");
+    assert.ok(pathKey, "the suite runs with a PATH set");
+    assert.equal(env[pathKey], process.env[pathKey], "PATH must survive or the binary cannot start");
   });
 });
 
@@ -437,6 +608,59 @@ describe("Local CLI binary discovery", () => {
     };
     assert.equal(resolveBinary("darwin", counting), "/opt/custom/tailscale");
     assert.equal(probes, 0, "an explicit override must not be second-guessed by a stat");
+  });
+
+  it("answers localCliBinaryAvailable from the override, the install paths, or PATH", () => {
+    // Drives the predicate the catalog's local-cli remedy keys on (TAILSCALE_BINARY
+    // is deleted by beforeEach here). The platform, exists and env are injected
+    // so every branch is pinned deterministically regardless of what the test host
+    // has installed.
+    //
+    // An existing override is a usable binary; a bad one is not.
+    assert.equal(
+      localCliBinaryAvailable("linux", (p) => p === "/opt/custom/tailscale", "/opt/custom/tailscale", {}),
+      true,
+      "an existing override is a usable binary",
+    );
+    assert.equal(
+      localCliBinaryAvailable("linux", () => false, join(tmpdir(), "definitely-not-a-real-tailscale-binary"), {}),
+      false,
+      "a bad override is not a usable binary",
+    );
+    // A default install path that exists is found without PATH.
+    assert.equal(
+      localCliBinaryAvailable("linux", (p) => p === "/usr/bin/tailscale", undefined, { PATH: "" }),
+      true,
+      "an existing install path answers true even with an empty PATH",
+    );
+    // No install path, but PATH has the bare name.
+    const fakeDir = join(tmpdir(), "fake-tailscale-dir");
+    const pathCandidate = join(fakeDir, "tailscale");
+    assert.equal(
+      localCliBinaryAvailable("linux", (p) => p === pathCandidate, undefined, { PATH: fakeDir }),
+      true,
+      "a tailscale on PATH answers true",
+    );
+    // Nothing anywhere: false, not a throw.
+    assert.equal(
+      localCliBinaryAvailable("linux", () => false, undefined, { PATH: fakeDir }),
+      false,
+      "no candidate and no PATH hit answers false",
+    );
+    assert.equal(
+      localCliBinaryAvailable("linux", () => false, undefined, { PATH: "" }),
+      false,
+    );
+    // Windows: an empty PATHEXT must still try the default .exe list, because
+    // the spawn resolves tailscale.exe regardless of the variable. The lookup
+    // hits whatever join path separator the host uses.
+    const winDir = join(tmpdir(), "fake-win-dir");
+    const winCandidate = join(winDir, "tailscale.exe");
+    assert.equal(
+      localCliBinaryAvailable("win32", (p) => p === winCandidate, undefined, { Path: winDir, PATHEXT: "" }),
+      true,
+      "PATHEXT='' must fall back to the default .exe list",
+    );
   });
 
   it("never offers tailscale.exe to a Linux process", () => {
@@ -577,7 +801,7 @@ describe("Local CLI tool handlers", () => {
       ok: boolean;
       data?: { BackendState: string };
       error?: string;
-      kind?: "output-limit" | "timeout";
+      kind?: "output-limit" | "timeout" | "queue-timeout" | "cancelled";
     }>;
     const statusHandler = (): StatusHandler =>
       findToolByName(localCliTools, "tailscale_local_status").handler as StatusHandler;
@@ -667,12 +891,14 @@ describe("Local CLI tool handlers", () => {
     });
 
     it("does not add the peer-map hint when the timeout was a concurrency-slot wait", async () => {
-      // The runner returns kind "timeout" for a queue wait too; that failure is
-      // not a slow status call, so the peers:false advice must stay off it.
+      // The runner carries its own kind for a queue wait; that failure is not a
+      // slow status call, so the peers:false advice must stay off it. Keyed on
+      // the discriminant rather than the message text, so a reworded error
+      // cannot turn the advice back on.
       const { localStatusHint } = await import("./tools/local-cli.js");
       const queueWait = {
         ok: false,
-        kind: "timeout" as const,
+        kind: "queue-timeout" as const,
         error:
           "'tailscale status --json' waited 31000ms for a local-CLI concurrency slot (4 spawns in flight) and timed out.",
       };
@@ -690,6 +916,14 @@ describe("Local CLI tool handlers", () => {
       assert.equal(localStatusHint({ ok: true }), null);
       assert.equal(localStatusHint({ ok: false, error: "exit 1" }), null);
       assert.equal(localStatusHint({ ok: false, kind: "other", error: "x" }), null);
+    });
+
+    it("localStatusHint returns null for kind cancelled", async () => {
+      // A client-cancelled status call is not a slow status call: the
+      // peers:false advice is about trimming the peer map, and the caller is
+      // already gone. A cancelled call must never get that hint.
+      const { localStatusHint } = await import("./tools/local-cli.js");
+      assert.equal(localStatusHint({ ok: false, kind: "cancelled", error: "Request cancelled by the client." }), null);
     });
   });
 
@@ -709,6 +943,26 @@ describe("Local CLI tool handlers", () => {
       const handler = tool.handler as (input: { target: string; count?: number }) => Promise<{ ok: boolean }>;
       await handler({ target: "my-laptop", count: 3 });
       assert.deepEqual(lastArgs, ["ping", "-c", "3", "my-laptop"]);
+    });
+
+    it("tailscale_ping scales its timeout budget with count", async () => {
+      // A high explicit count advertises a longer block, so the spawn budget
+      // has to grow with it: a count-20 ping pinned to the 30s default would be
+      // killed mid-run on a slow DERP path and read as a connectivity failure.
+      // The budget is 15s + 5s per attempt (capped at 120s), and an omitted
+      // count stays on the 30s default so the flagless ping is untouched.
+      const timeouts: Array<number | undefined> = [];
+      const spy: ExecFileSpy = (_file, _args, options, cb) => {
+        timeouts.push(options.timeout);
+        setImmediate(() => cb(null, "pong 1ms\n", ""));
+      };
+      __setExecFileForTests(spy as unknown as Parameters<typeof __setExecFileForTests>[0]);
+      const tool = findToolByName(localCliTools, "tailscale_ping");
+      const handler = tool.handler as (input: { target: string; count?: number }) => Promise<{ ok: boolean }>;
+      await handler({ target: "100.64.0.1", count: 1 });
+      await handler({ target: "100.64.0.1", count: 20 });
+      await handler({ target: "100.64.0.1" });
+      assert.deepEqual(timeouts, [20_000, 115_000, 30_000]);
     });
 
     it("accepts a MagicDNS-style FQDN", async () => {
@@ -1101,15 +1355,18 @@ describe("Local CLI tools requiring tailscale >= 1.102.1", () => {
   });
 
   it("every local CLI tool runs on the default 30s timeout budget", async () => {
-    // No handler in tools/local-cli.ts passes options.timeoutMs, so all of them
-    // run on local-cli-runner.ts's DEFAULT_TIMEOUT_MS. Every other timeout test in this file
-    // names its own value, which left the default's VALUE unpinned: a 30_000 ->
-    // 3_000 typo, or a new handler that supplies its own tight budget, would ship
-    // green and surface only in production, as `tailscale netcheck --format=json`
-    // timing out. That command probes DERP regions serially and is the slowest of
-    // the set, so the default is sized for it rather than for status. (Its
+    // Every handler in the loop below is invoked with only its required input
+    // (tailscale_ping gets no count), so each one runs on local-cli-runner.ts's
+    // DEFAULT_TIMEOUT_MS. Every other timeout test in this file names its own
+    // value, which left the default's VALUE unpinned: a 30_000 -> 3_000 typo, or
+    // a new handler that supplies its own tight budget, would ship green and
+    // surface only in production, as `tailscale netcheck --format=json` timing
+    // out. That command probes DERP regions serially and is the slowest of the
+    // set, so the default is sized for it rather than for status. (Its
     // multi-second envelope is Tailscale's documented behavior, not a figure
-    // measured in this repo.)
+    // measured in this repo.) tailscale_ping is the one handler that passes its
+    // own options.timeoutMs when count is provided; that count-scaled budget is
+    // pinned separately in the tailscale_ping block above.
     const optionsSeen: Array<{ timeout?: number }> = [];
     installFakeExec((_file, _args, options, cb) => {
       optionsSeen.push(options);

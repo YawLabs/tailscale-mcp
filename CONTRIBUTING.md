@@ -40,7 +40,7 @@ Development requires **Node.js 22+** (the test script passes a glob to `node --t
 |---------|-------------|
 | `npm install` | Install dependencies |
 | `npm run build` | Compile TypeScript |
-| `npm run dev` | Run in development mode |
+| `npm run dev` | Recompile on change (`tsc --watch`) |
 | `npm test` | Run the test suite |
 | `npm run lint` | Check for lint errors |
 | `npm run lint:fix` | Auto-fix lint and formatting |

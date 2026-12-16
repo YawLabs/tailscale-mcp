@@ -22,6 +22,16 @@ describe("full-pass tools-b fixes", () => {
       assert.match(tool.description, /TAILSCALE_MAX_CONCURRENT/);
       assert.match(tool.description, /429/);
     });
+
+    it("caps deviceIds at 500 at the schema", async () => {
+      // Each id is a separate write POST, so an unbounded list is a single call
+      // fanning out to an unbounded number of device updates.
+      const { deviceTools } = await import("./tools/devices.js");
+      const schema = findTool(deviceTools, "tailscale_set_devices_authorized").inputSchema;
+      const ids = (n: number) => Array.from({ length: n }, (_, i) => `n${i}`);
+      assert.equal(schema.safeParse({ deviceIds: ids(500), authorized: true }).success, true);
+      assert.equal(schema.safeParse({ deviceIds: ids(501), authorized: true }).success, false);
+    });
   });
 
   describe("tailscale_update_tailnet_settings devicesKeyDurationDays", () => {

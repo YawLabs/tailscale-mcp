@@ -45,13 +45,10 @@ function isValidIpTarget(s: string): boolean {
 export function localStatusHint(result: { ok: boolean; kind?: string; error?: string }): string | null {
   if (result.ok) return null;
   if (result.kind === "output-limit") return " Retry with peers:false or activeOnly:true.";
-  if (result.kind === "timeout") {
-    // A timeout waiting for a concurrency slot is NOT a slow status call -- it
-    // means four other spawns are still running -- so the peer-map advice does
-    // not apply and is left off that case.
-    if (/for a local-CLI concurrency slot/.test(result.error ?? "")) return null;
-    return ". On a large tailnet this is usually the peer map -- retry with peers:false.";
-  }
+  // A queue wait is NOT a slow status call -- it means four other spawns are
+  // still running -- so the peer-map advice does not apply and is left off.
+  if (result.kind === "queue-timeout") return null;
+  if (result.kind === "timeout") return ". On a large tailnet this is usually the peer map -- retry with peers:false.";
   return null;
 }
 
@@ -137,7 +134,10 @@ export const localCliTools = [
       const args = ["ping"];
       if (input.count !== undefined) args.push("-c", String(input.count));
       args.push(input.target);
-      return runTailscaleCli(args);
+      // A high explicit count advertises longer blocking, so scale the budget
+      // past the 30s default instead of killing a legitimate ping mid-run.
+      const timeoutMs = input.count !== undefined ? Math.min(120_000, 15_000 + input.count * 5_000) : undefined;
+      return runTailscaleCli(args, timeoutMs !== undefined ? { timeoutMs } : {});
     },
   },
   {

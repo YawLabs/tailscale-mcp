@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiDelete, apiGet, apiPost, DEVICE_ID_HINT, encPath, getTailnet } from "../api.js";
+import { apiDelete, apiGet, apiPost, DEVICE_ID_HINT, encPath, tailnetSegment } from "../api.js";
 import { INVITABLE_ROLES, type InvitableRole } from "./users.js";
 
 export const inviteTools = [
@@ -134,7 +134,7 @@ export const inviteTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/user-invites`);
+      return apiGet(`/tailnet/${tailnetSegment()}/user-invites`);
     },
   },
   {
@@ -166,7 +166,7 @@ export const inviteTools = [
       // object. The tests pin what the handler sends, not what the API wants.
       // Tracked as finding C1, gated on the live probe P2-C1-user-invite
       // (scripts/lib/probe-plans/p2-c1-user-invite.mjs).
-      return apiPost(`/tailnet/${getTailnet()}/user-invites`, body);
+      return apiPost(`/tailnet/${tailnetSegment()}/user-invites`, body);
     },
   },
   {

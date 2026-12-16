@@ -46,7 +46,7 @@ describe("the Yaw MCP floor is consistent across this repo", () => {
 
 describe("check-yaw-mcp-floor catches drift", () => {
   it("passes a tree with the pinned range and a current claim", () => {
-    const root = fixture({ compliance: "^0.20.4", readme: "Tested with Yaw MCP 1.1.18 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.10 or newer.\n" });
     const r = runChecker(root);
     assert.equal(r.code, 0, r.out);
   });
@@ -58,16 +58,25 @@ describe("check-yaw-mcp-floor catches drift", () => {
     assert.match(r.out, /DRIFT: package\.json pins @yawlabs\/mcp-compliance \^0\.19\.0/);
   });
 
+  it("flags the same version written as a range, since the pin is an exact string", () => {
+    // YAW_MCP_COMPLIANCE_RANGE is a bare exact version (0.21.5); the check is
+    // equality, so a caret spelling of the same version is still drift.
+    const root = fixture({ compliance: "^0.21.5" });
+    const r = runChecker(root);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /DRIFT: package\.json pins @yawlabs\/mcp-compliance \^0\.21\.5/);
+  });
+
   it("does not require the devDependency at all", () => {
-    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.1.18 or newer.\n" }));
+    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.2.10 or newer.\n" }));
     assert.equal(r.code, 0, r.out);
   });
 
   it("flags a README claim naming the previous floor, with file and line", () => {
-    const root = fixture({ compliance: "^0.20.4", readme: "# x\n\nTested with Yaw MCP 1.1.17 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "# x\n\nTested with Yaw MCP 1.2.9 or newer.\n" });
     const r = runChecker(root);
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /README\.md:3 +says 1\.1\.17/);
+    assert.match(r.out, /README\.md:3 +says 1\.2\.9/);
   });
 
   it("flags a stale yaw-mcp claim in CLAUDE.md", () => {
@@ -80,7 +89,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   it("does NOT flag historical mentions of older releases", () => {
     const root = fixture({
       readme:
-        "Tested with Yaw MCP 1.1.18 or newer.\n" +
+        "Tested with Yaw MCP 1.2.10 or newer.\n" +
         "Cutting @yawlabs/mcp 1.0.17 moved the grader.\n" +
         "0.20.2 is the one Yaw MCP 1.1.12 requires.\n" +
         "Yaw MCP keeps the first 100,000 bytes by default.\n" +
@@ -93,10 +102,10 @@ describe("check-yaw-mcp-floor catches drift", () => {
   it("flags a README whose floor claim was reworded or removed", () => {
     // With no compliance devDependency the README sentence is all the drift half
     // checks; losing it used to report "no drift" while checking nothing.
-    for (const readme of ["Requires Yaw MCP 1.1.18+.\n", "# x\n", undefined]) {
+    for (const readme of ["Requires Yaw MCP 1.2.10+.\n", "# x\n", undefined]) {
       const r = runChecker(fixture({ readme }));
       assert.equal(r.code, 1, r.out);
-      assert.match(r.out, /DRIFT: no "Yaw MCP 1\.1\.18 or newer" claim found/);
+      assert.match(r.out, /DRIFT: no "Yaw MCP 1\.2\.10 or newer" claim found/);
       assert.doesNotMatch(r.out, /no drift/);
     }
   });

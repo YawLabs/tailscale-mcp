@@ -1,6 +1,7 @@
 import type { ZodObject, ZodRawShape } from "zod";
-import { apiGet, getTailnet } from "./api.js";
+import { apiGet, getTailnet, tailnetSegment } from "./api.js";
 import { envFlagOn } from "./env-flag.js";
+import { runWithRequestSignal } from "./request-context.js";
 import { aclTools } from "./tools/acl.js";
 import { auditTools } from "./tools/audit.js";
 import { deviceTools } from "./tools/devices.js";
@@ -122,12 +123,27 @@ export type Tool = {
  *   log-streaming.ts), so reading before writing does not capture enough to
  *   put the old destination back -- unlike the setters excluded above.
  *
+ * A second class meets the same criterion from the other direction:
+ * credential-minting and standing-privilege grants. `create_key`,
+ * `create_oauth_app`, `create_org_tailnet` and `create_webhook` return a secret
+ * that is never returned again, so a re-issued call cannot restore the value
+ * the caller minted; `update_key` can widen an OAuth client's scopes or tags,
+ * `update_user_role` accepts role "owner", `update_tailnet_settings` can switch
+ * off HTTPS certificates or flow logging and shrink the admin session timeout,
+ * and `set_contacts` can replace the security contact that breach notices go
+ * to. Each grants privilege or a credential that outlives the call, which the
+ * caller cannot undo with information it still holds.
+ *
  * Alphabetised so an omission is easy to spot, and pinned by a name-literal
  * test rather than derived from annotations -- deriving it would make the test
  * agree with whatever the annotations happen to say, which is the bug the test
  * exists to catch.
  */
 export const FORCED_APPROVAL_TOOLS: readonly string[] = [
+  "tailscale_create_key",
+  "tailscale_create_oauth_app",
+  "tailscale_create_org_tailnet",
+  "tailscale_create_webhook",
   "tailscale_delete_device",
   "tailscale_delete_key",
   "tailscale_delete_log_stream_config",
@@ -137,8 +153,12 @@ export const FORCED_APPROVAL_TOOLS: readonly string[] = [
   "tailscale_delete_user",
   "tailscale_delete_webhook",
   "tailscale_rotate_webhook_secret",
+  "tailscale_set_contacts",
   "tailscale_set_log_stream_config",
   "tailscale_update_acl",
+  "tailscale_update_key",
+  "tailscale_update_tailnet_settings",
+  "tailscale_update_user_role",
 ];
 
 /**
@@ -382,11 +402,22 @@ export type MCPToolResponse = {
  * `{success: true}` default when neither is present. A return value that is
  * not an envelope (no boolean `ok`) is rendered verbatim as JSON.
  */
-export function wrapToolHandler(tool: ToolLike): (input: Record<string, unknown>) => Promise<MCPToolResponse> {
-  return async (input: Record<string, unknown>) => {
+export function wrapToolHandler(
+  tool: ToolLike,
+): (input: Record<string, unknown>, extra?: { signal?: AbortSignal }) => Promise<MCPToolResponse> {
+  return async (input: Record<string, unknown>, extra?: { signal?: AbortSignal }) => {
     try {
-      const result = await tool.handler(input);
-      const response = result as { ok?: unknown; data?: unknown; error?: string; rawBody?: string } | null;
+      // The SDK passes the client's cancel signal on `extra.signal`; put it in
+      // AsyncLocalStorage so the API client and local CLI runner stop retrying
+      // (and abort in-flight fetches/children) when the client gives up.
+      const result = await runWithRequestSignal(extra?.signal, () => tool.handler(input));
+      const response = result as {
+        ok?: unknown;
+        data?: unknown;
+        error?: string;
+        rawBody?: string;
+        status?: number;
+      } | null;
 
       // Branch on the envelope SHAPE, not on `!response.ok` truthiness. A
       // handler that returns a bare payload, undefined, or an object without a
@@ -402,11 +433,17 @@ export function wrapToolHandler(tool: ToolLike): (input: Record<string, unknown>
       }
 
       if (!response.ok) {
+        // An empty/missing error keeps the status instead of rendering "Unknown
+        // error": the tool surface should keep the status the way the resources
+        // already do. apiGet reports status 0 for transport failures and a real
+        // status for HTTP failures, so 0 still names a failure.
+        const detail =
+          response.error || (typeof response.status === "number" ? `HTTP ${response.status}` : "Unknown error");
         return {
           content: [
             {
               type: "text" as const,
-              text: `Error: ${response.error || "Unknown error"}`,
+              text: `Error: ${detail}`,
             },
           ],
           isError: true,
@@ -483,13 +520,13 @@ export const tailnetStatusResource = catchResourceErrors("application/json", asy
 // composeTailnetStatusData, which backs tailnetStatusResource, uses the same
 // `||` on its own errors bag for the same reason.)
 export const tailnetDevicesResource = catchResourceErrors("application/json", async (uri: URL) => {
-  const res = await apiGet(`/tailnet/${getTailnet()}/devices`);
+  const res = await apiGet(`/tailnet/${tailnetSegment()}/devices`);
   if (!res.ok) return resourceErrorContents(uri, "application/json", res.error || `HTTP ${res.status}`);
   return { contents: [{ uri: uri.href, text: JSON.stringify(res.data, null, 2), mimeType: "application/json" }] };
 });
 
 export const tailnetAclResource = catchResourceErrors("application/hujson", async (uri: URL) => {
-  const res = await apiGet(`/tailnet/${getTailnet()}/acl`, { acceptRaw: true, accept: "application/hujson" });
+  const res = await apiGet(`/tailnet/${tailnetSegment()}/acl`, { acceptRaw: true, accept: "application/hujson" });
   if (res.ok) {
     return { contents: [{ uri: uri.href, text: res.rawBody ?? "", mimeType: "application/hujson" }] };
   }
@@ -498,27 +535,13 @@ export const tailnetAclResource = catchResourceErrors("application/hujson", asyn
   return resourceErrorContents(uri, "application/hujson", res.error || `HTTP ${res.status}`);
 });
 
+// One call to the unified endpoint (the same one tailscale_get_dns_configuration
+// uses) instead of four per-setting GETs: the API returns nameservers,
+// searchPaths, splitDNS and preferences together, so a new DNS field cannot be
+// forgotten in a hand-written merge. On failure the atomic {error} shape -- the
+// resource is composite only in the data it holds, not in how it fetches.
 export const tailnetDnsResource = catchResourceErrors("application/json", async (uri: URL) => {
-  const [nameservers, searchPaths, splitDns, preferences] = await Promise.all([
-    apiGet(`/tailnet/${getTailnet()}/dns/nameservers`),
-    apiGet(`/tailnet/${getTailnet()}/dns/searchpaths`),
-    apiGet(`/tailnet/${getTailnet()}/dns/split-dns`),
-    apiGet(`/tailnet/${getTailnet()}/dns/preferences`),
-  ]);
-  const data: Record<string, unknown> = {
-    nameservers: nameservers.ok ? nameservers.data : null,
-    searchPaths: searchPaths.ok ? searchPaths.data : null,
-    splitDns: splitDns.ok ? splitDns.data : null,
-    preferences: preferences.ok ? preferences.data : null,
-  };
-  const errors: Record<string, string> = {};
-  // `||` not `??` on all four slots -- see tailnetDevicesResource above. An
-  // empty-body failure would otherwise park "" in the bag, which reads as
-  // "this slot failed for no reason" instead of naming the status.
-  if (!nameservers.ok) errors.nameservers = nameservers.error || `HTTP ${nameservers.status}`;
-  if (!searchPaths.ok) errors.searchPaths = searchPaths.error || `HTTP ${searchPaths.status}`;
-  if (!splitDns.ok) errors.splitDns = splitDns.error || `HTTP ${splitDns.status}`;
-  if (!preferences.ok) errors.preferences = preferences.error || `HTTP ${preferences.status}`;
-  if (Object.keys(errors).length > 0) data.errors = errors;
-  return { contents: [{ uri: uri.href, text: JSON.stringify(data, null, 2), mimeType: "application/json" }] };
+  const res = await apiGet(`/tailnet/${tailnetSegment()}/dns/configuration`);
+  if (!res.ok) return resourceErrorContents(uri, "application/json", res.error || `HTTP ${res.status}`);
+  return { contents: [{ uri: uri.href, text: JSON.stringify(res.data, null, 2), mimeType: "application/json" }] };
 });

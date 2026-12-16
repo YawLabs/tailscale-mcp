@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiGet, apiPost, encPath, getTailnet } from "../api.js";
+import { apiGet, apiPost, encPath, tailnetSegment } from "../api.js";
 
 // Every tailnet user role, in the order the tools have always listed them.
 export const USER_ROLES = [
@@ -49,7 +49,7 @@ export const userTools = [
       if (input.type) params.set("type", input.type);
       if (input.role) params.set("role", input.role);
       const qs = params.toString();
-      return apiGet(`/tailnet/${getTailnet()}/users${qs ? `?${qs}` : ""}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/users${qs ? `?${qs}` : ""}`);
     },
   },
   {
@@ -130,7 +130,8 @@ export const userTools = [
     annotations: {
       title: "Update user role",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Accepts role "owner": an unprompted owner promotion is standing privilege.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },

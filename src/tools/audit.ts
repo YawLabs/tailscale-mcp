@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiGet, getTailnet } from "../api.js";
+import { apiGet, tailnetSegment } from "../api.js";
 
 /**
  * Validate that a string is a valid RFC3339 date-time.
@@ -189,7 +189,7 @@ export const auditTools = [
       for (const actor of input.actor ?? []) params.append("actor", actor);
       for (const target of input.target ?? []) params.append("target", target);
       for (const event of input.event ?? []) params.append("event", event);
-      return apiGet(`/tailnet/${getTailnet()}/logging/configuration?${params}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/logging/configuration?${params}`);
     },
   },
   {
@@ -223,7 +223,7 @@ export const auditTools = [
       const wireEnd = input.end ? input.end : isoSecond(new Date());
       assertLogRange(input.start, input.end, "tailscale_get_network_flow_logs", Date.parse(wireEnd));
       const params = new URLSearchParams({ start: input.start, end: wireEnd });
-      return apiGet(`/tailnet/${getTailnet()}/logging/network?${params}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/logging/network?${params}`);
     },
   },
 ] as const;

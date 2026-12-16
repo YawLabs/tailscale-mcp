@@ -15,6 +15,9 @@
 
 import { execFile as execFileCb } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { join as joinPath, delimiter as pathDelimiter } from "node:path";
+import { cancelled, currentRequestSignal, REQUEST_CANCELLED_ERROR } from "./request-context.js";
+import { createSlotLimiter, type SlotLimiter } from "./semaphore.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_BUFFER_BYTES = 10 * 1024 * 1024;
@@ -136,6 +139,79 @@ function resolveBinary(
   return PATH_BINARY;
 }
 
+/**
+ * Whether a usable `tailscale` binary exists on this machine. Read only when
+ * the catalog phrases the local-cli remedy (see tools/meta.ts): telling an
+ * operator to set TAILSCALE_LOCAL_CLI=1 on a machine with no CLI installed
+ * sends them to a second round of "why is nothing here", so the remedy names
+ * the missing install too.
+ *
+ * Synchronous and stat-only, like resolveBinary -- no subprocess. A
+ * TAILSCALE_BINARY override is answered by a stat on that path: a wrong
+ * override is a bad config, not a missing install.
+ */
+export function localCliBinaryAvailable(
+  platform: string = process.platform,
+  exists: (path: string) => boolean = existsSync,
+  override: string | undefined = readBinaryOverride(),
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (override) return exists(override);
+  const resolved = resolveBinary(platform, exists, override);
+  // resolveBinary returns a candidate path only after stat'ing it; the bare
+  // name is the one case PATH still has to answer.
+  if (resolved !== PATH_BINARY) return true;
+  const exts = pathExecutableSuffixes(platform, env);
+  // PATH, looked up by the key's own spelling: on Windows the environment block
+  // says "Path", and a bare env.PATH misses it there.
+  const pathKey = Object.keys(env).find((k) => (platform === "win32" ? k.toUpperCase() : k) === "PATH");
+  const pathValue = pathKey ? (env[pathKey] ?? "") : "";
+  return pathValue
+    .split(pathDelimiter)
+    .filter(Boolean)
+    .some((dir) => exts.some((ext) => exists(joinPath(dir, `${PATH_BINARY}${ext}`))));
+}
+
+/**
+ * The suffix list a PATH lookup appends to the bare name for `platform`: on
+ * Windows the spawn finds tailscale.exe / .cmd through PATHEXT, and the other
+ * platforms append nothing. An empty PATHEXT still gets the default list --
+ * the spawn resolves .exe regardless of what the variable says. Split out so
+ * the delimiter is the platform's, not the test host's.
+ */
+function pathExecutableSuffixes(platform: string, env: NodeJS.ProcessEnv): string[] {
+  if (platform !== "win32") return [""];
+  const parsed = (env.PATHEXT ?? "")
+    .split(";")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return parsed.length > 0 ? parsed : [".com", ".exe", ".bat", ".cmd"];
+}
+
+/**
+ * The environment handed to the child `tailscale` process: process.env minus
+ * every TAILSCALE_* variable. The CLI has no use for any of them, and
+ * TAILSCALE_API_KEY / TAILSCALE_OAUTH_CLIENT_SECRET are admin credentials with
+ * no reason to reach a diagnostic subprocess. TAILSCALE_BINARY is read by this
+ * runner, not the child. PATH and the platform's own variables stay, or the
+ * binary cannot start.
+ *
+ * Windows env names are matched case-insensitively: a client launched from
+ * Explorer passes native casings (Path, SystemRoot), so a case-sensitive filter
+ * would let a `Tailscale_...` spelling through.
+ */
+function childEnv(): NodeJS.ProcessEnv {
+  const isWindows = process.platform === "win32";
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const upper = isWindows ? key.toUpperCase() : key;
+    if (upper.startsWith("TAILSCALE_")) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
 /** True when this Linux is running under WSL. Cheap, and only read on ENOENT. */
 function looksLikeWsl(platform: string, procVersion: () => string = readProcVersion): boolean {
   if (platform !== "linux") return false;
@@ -240,10 +316,13 @@ export interface CliResult<T = unknown> {
   data?: T;
   rawBody?: string;
   error?: string;
-  // Machine-readable class for the two failure shapes callers branch on.
-  // Callers used to substring-match the error text, which silently stopped
-  // matching if a message here was reworded. Absent on every other failure.
-  kind?: "output-limit" | "timeout";
+  // Machine-readable class for the failure shapes callers branch on. Callers
+  // used to substring-match the error text, which silently stopped matching if a
+  // message here was reworded. Absent on every other failure. "queue-timeout" is
+  // its own class rather than a "timeout": the spawn never ran, so advice about
+  // how to make a slow call finish does not apply. "cancelled" is the MCP client
+  // aborting the call, which no advice string applies to either.
+  kind?: "output-limit" | "timeout" | "queue-timeout" | "cancelled";
   // exitCode is the binary's exit code when one was produced. Absent on
   // ENOENT (binary not found) and on timeout (we killed it).
   exitCode?: number;
@@ -254,6 +333,8 @@ export interface RunOptions {
   parseJson?: boolean;
   /** Per-invocation timeout in ms. Defaults to DEFAULT_TIMEOUT_MS. */
   timeoutMs?: number;
+  /** Cancels the call; defaults to the request signal in context (see request-context.ts). */
+  signal?: AbortSignal;
 }
 
 /**
@@ -266,56 +347,53 @@ export interface RunOptions {
  * and wiring one here would double the surface the sandbox allow-list has to
  * track (see bin/tailscale-mcp.mjs's `const env = [...]`) for a policy that is
  * about process fan-out, not operator tuning. Change the constant to change it.
- *
- * Slot hand-off, not decrement-then-increment: the releasing caller hands its
- * slot to the queued waiter directly, so the counter never dips in the gap
- * between "one spawn finished" and "the waiter resumes" -- a fresh arrival in
- * that microtask window would otherwise take the slot too and push real
- * concurrency past the cap. Same shape as api.ts's withConcurrencyLimit.
  */
 const MAX_CLI_CONCURRENCY = 4;
-let cliInFlight = 0;
-// Each queue entry carries its own resolver and a "settled" flag, so a waiter
-// that times out can be removed from the queue and a hand-off can never be
-// delivered to a waiter that already gave up. Mirrors api.ts's withConcurrencyLimit.
-const cliQueue: Array<{ grant: () => void }> = [];
+// Shared FIFO slot limiter (see semaphore.ts): direct slot hand-off, so the
+// counter never dips in the gap between "one spawn finished" and "the waiter
+// resumes" -- a fresh arrival in that microtask window would otherwise take the
+// slot too and push real concurrency past the cap.
+const cliLimiter: SlotLimiter = createSlotLimiter();
 
 /**
  * Wait for a spawn slot, bounded by `maxWaitMs` (the call's timeout budget plus
  * headroom for the spawn itself). FIFO, so a burst cannot starve an early
- * caller. Returns false on timeout; the waiter has left the queue and holds no
- * slot, so the caller never has to release one.
+ * caller. Returns false on timeout or when `signal` aborts while waiting; in
+ * both cases the waiter has left the queue and holds no slot, so the caller
+ * never has to release one.
  */
-async function acquireCliSlot(maxWaitMs: number): Promise<boolean> {
-  if (cliInFlight < MAX_CLI_CONCURRENCY) {
-    cliInFlight++;
-    return true;
-  }
+function acquireCliSlot(maxWaitMs: number, signal: AbortSignal | undefined): Promise<boolean> {
+  const acquired = cliLimiter.acquire(MAX_CLI_CONCURRENCY, maxWaitMs);
+  if (!signal) return acquired;
+  // The limiter knows nothing of cancellation: race the queue wait against the
+  // abort, and hand a slot that arrives to a cancelled waiter straight back so
+  // it is never leaked.
   return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(
-      () => {
-        const i = cliQueue.indexOf(entry);
-        if (i !== -1) cliQueue.splice(i, 1);
-        resolve(false);
-      },
-      Math.max(0, maxWaitMs),
-    );
-    const entry = {
-      grant: (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      },
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+      // If the slot is granted after this point, give it back.
+      acquired.then((got) => {
+        if (got) cliLimiter.release();
+      });
     };
-    cliQueue.push(entry);
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    acquired.then((got) => {
+      signal.removeEventListener("abort", onAbort);
+      if (settled) {
+        // Timeout already resolved false; nothing is held.
+        return;
+      }
+      settled = true;
+      resolve(got);
+    });
   });
-}
-
-/** Release the slot, handing it to the longest-waiting caller if there is one. */
-function releaseCliSlot(): void {
-  const next = cliQueue.shift();
-  if (next)
-    next.grant(); // slot passes straight to the waiter; cliInFlight is unchanged
-  else cliInFlight--;
 }
 
 /**
@@ -333,6 +411,13 @@ export async function runTailscaleCli<T = unknown>(args: string[], options: RunO
   const binary = resolveBinary(process.platform, existsSync, override);
   const fromEnv = override !== undefined;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  // Explicit option wins; otherwise the request signal in context, so a tool
+  // handler run inside runWithRequestSignal needs no extra plumbing.
+  const signal = options.signal ?? currentRequestSignal();
+  const cancelledResult = (): CliResult<T> => ({ ok: false, kind: "cancelled", error: REQUEST_CANCELLED_ERROR });
+
+  // Already cancelled before taking a slot: never queue and never spawn.
+  if (cancelled(signal)) return cancelledResult();
 
   // Held for the WHOLE call -- spawn through callback -- so the cap counts
   // executions, not just launches, and the timeout budget is not eaten by queue
@@ -340,29 +425,64 @@ export async function runTailscaleCli<T = unknown>(args: string[], options: RunO
   // The queue is awaited outside the promise below on purpose: resolving (never
   // rejecting) has to be the only outcome the caller can observe, and every
   // early `return resolve(...)` inside has to release the slot first, so release
-  // happens in one place -- the callback -- rather than per branch. The one
-  // other place is the catch below, for the call that never reaches a callback.
+  // happens in one place -- `releaseOnce` on the callback -- rather than per
+  // branch. The one other place is the catch below, for the call that never
+  // reaches a callback.
   // Bound the queue wait by the same budget the spawn gets: a waiter that
   // cannot start within timeoutMs would otherwise hang forever behind a hung
   // child, and a later caller with a fresh timeout would never get in either.
   // Add a little headroom so a call that starts just after the timer still
   // gets its full spawn window.
-  const gotSlot = await acquireCliSlot(timeoutMs + QUEUE_GRACE_MS);
+  const gotSlot = await acquireCliSlot(timeoutMs + QUEUE_GRACE_MS, signal);
   if (!gotSlot) {
+    // A cancelled waiter names no wait budget: it left the queue because the
+    // client aborted, not because it timed out.
+    if (cancelled(signal)) return cancelledResult();
     return {
       ok: false,
-      kind: "timeout",
+      kind: "queue-timeout",
       error: `'${binary} ${args.join(" ")}' waited ${timeoutMs + QUEUE_GRACE_MS}ms for a local-CLI concurrency slot (${MAX_CLI_CONCURRENCY} spawns in flight) and timed out.`,
     };
   }
+  // An abort between the grant and here hands the slot straight back.
+  if (cancelled(signal)) {
+    cliLimiter.release();
+    return cancelledResult();
+  }
 
   return new Promise((resolve) => {
+    // Exactly one release per granted slot: the callback can fire once, and the
+    // synchronous-throw catch below is mutually exclusive with it. A second
+    // release would hand a slot this call never held to a queued waiter or
+    // drive the in-flight count negative.
+    let released = false;
+    const releaseOnce = (): void => {
+      if (released) return;
+      released = true;
+      cliLimiter.release();
+    };
     // windowsHide: a server launched from a GUI client (no console of its own)
     // would otherwise flash a console window for every CLI call on Windows. The
     // launcher sets it on its spawns for the same reason.
-    const execOptions = { timeout: timeoutMs, maxBuffer: MAX_BUFFER_BYTES, windowsHide: true };
+    //
+    // env: an explicit child environment with every TAILSCALE_* variable
+    // dropped. The CLI needs none of them, and inheriting process.env handed it
+    // TAILSCALE_API_KEY / TAILSCALE_OAUTH_CLIENT_SECRET -- admin credentials
+    // carried into a diagnostic subprocess. PATH and the platform's own
+    // variables stay so the binary can still start; nothing the operator set
+    // for THIS server reaches the child.
+    //
+    // signal: a client abort kills the child and lands in onExit as an AbortError.
+    const execOptions: {
+      timeout: number;
+      maxBuffer: number;
+      windowsHide: boolean;
+      env: NodeJS.ProcessEnv;
+      signal?: AbortSignal;
+    } = { timeout: timeoutMs, maxBuffer: MAX_BUFFER_BYTES, windowsHide: true, env: childEnv() };
+    if (signal) execOptions.signal = signal;
     const onExit = (err: Error | null, stdout: unknown, stderr: unknown): void => {
-      releaseCliSlot();
+      releaseOnce();
       // String-coerce defensively: execFile with the default 'utf8' encoding
       // returns strings, but a future env-level encoding override or a test
       // injecting Buffer could surprise us. String(null) is "null" which
@@ -372,6 +492,12 @@ export async function runTailscaleCli<T = unknown>(args: string[], options: RunO
 
       if (err) {
         const errno = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+        // The client aborted and we killed the child: report the cancellation,
+        // not a timeout (execFile's abort kill also sets `killed`).
+        if (cancelled(signal)) {
+          resolve(cancelledResult());
+          return;
+        }
         if (errno.code === "ENOENT") {
           resolve({
             ok: false,
@@ -447,12 +573,16 @@ export async function runTailscaleCli<T = unknown>(args: string[], options: RunO
     // execFile can throw before it spawns anything (see describeSpawnThrow), and
     // then the callback never runs. Left uncaught, that rejected a promise
     // documented as never rejecting and kept the slot for good: after
-    // MAX_CLI_CONCURRENCY such calls every later one waited in acquireCliSlot
+    // MAX_CLI_CONCURRENCY such calls every later one waited in the queue
     // forever, with no timeout to end it because the timeout starts at spawn.
     try {
       execFileImpl(binary, args, execOptions, onExit);
     } catch (thrown) {
-      releaseCliSlot();
+      releaseOnce();
+      if (cancelled(signal)) {
+        resolve(cancelledResult());
+        return;
+      }
       resolve({ ok: false, error: describeSpawnThrow(thrown, binary, fromEnv, process.platform) });
     }
   });

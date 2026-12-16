@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiGet, apiPatch, apiPost, apiPut, getTailnet } from "../api.js";
+import { apiGet, apiPatch, apiPost, apiPut, tailnetSegment } from "../api.js";
 
 export const dnsTools = [
   {
@@ -14,7 +14,7 @@ export const dnsTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/dns/nameservers`);
+      return apiGet(`/tailnet/${tailnetSegment()}/dns/nameservers`);
     },
   },
   {
@@ -34,7 +34,7 @@ export const dnsTools = [
       dns: z.array(z.string()).describe("List of DNS server IP addresses (e.g. ['8.8.8.8', '1.1.1.1'])"),
     }),
     handler: async (input: { dns: string[] }) => {
-      return apiPost(`/tailnet/${getTailnet()}/dns/nameservers`, { dns: input.dns });
+      return apiPost(`/tailnet/${tailnetSegment()}/dns/nameservers`, { dns: input.dns });
     },
   },
   {
@@ -49,7 +49,7 @@ export const dnsTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/dns/searchpaths`);
+      return apiGet(`/tailnet/${tailnetSegment()}/dns/searchpaths`);
     },
   },
   {
@@ -67,7 +67,7 @@ export const dnsTools = [
       searchPaths: z.array(z.string()).describe("List of DNS search domains (e.g. ['example.com', 'internal.corp'])"),
     }),
     handler: async (input: { searchPaths: string[] }) => {
-      return apiPost(`/tailnet/${getTailnet()}/dns/searchpaths`, {
+      return apiPost(`/tailnet/${tailnetSegment()}/dns/searchpaths`, {
         searchPaths: input.searchPaths,
       });
     },
@@ -84,7 +84,7 @@ export const dnsTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/dns/split-dns`);
+      return apiGet(`/tailnet/${tailnetSegment()}/dns/split-dns`);
     },
   },
   {
@@ -111,7 +111,7 @@ export const dnsTools = [
         ),
     }),
     handler: async (input: { splitDns: Record<string, string[] | null> }) => {
-      return apiPut(`/tailnet/${getTailnet()}/dns/split-dns`, input.splitDns);
+      return apiPut(`/tailnet/${tailnetSegment()}/dns/split-dns`, input.splitDns);
     },
   },
   {
@@ -126,7 +126,7 @@ export const dnsTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/dns/preferences`);
+      return apiGet(`/tailnet/${tailnetSegment()}/dns/preferences`);
     },
   },
   {
@@ -144,7 +144,7 @@ export const dnsTools = [
       magicDNS: z.boolean().describe("Whether to enable MagicDNS"),
     }),
     handler: async (input: { magicDNS: boolean }) => {
-      return apiPost(`/tailnet/${getTailnet()}/dns/preferences`, {
+      return apiPost(`/tailnet/${tailnetSegment()}/dns/preferences`, {
         magicDNS: input.magicDNS,
       });
     },
@@ -171,7 +171,7 @@ export const dnsTools = [
         ),
     }),
     handler: async (input: { splitDns: Record<string, string[] | null> }) => {
-      return apiPatch(`/tailnet/${getTailnet()}/dns/split-dns`, input.splitDns);
+      return apiPatch(`/tailnet/${tailnetSegment()}/dns/split-dns`, input.splitDns);
     },
   },
   {
@@ -187,7 +187,7 @@ export const dnsTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/dns/configuration`);
+      return apiGet(`/tailnet/${tailnetSegment()}/dns/configuration`);
     },
   },
   {
@@ -254,7 +254,7 @@ export const dnsTools = [
           "No fields to update. Provide at least one of: nameservers, searchPaths, splitDNS, preferences.",
         );
       }
-      return apiPost(`/tailnet/${getTailnet()}/dns/configuration`, body);
+      return apiPost(`/tailnet/${tailnetSegment()}/dns/configuration`, body);
     },
   },
 ] as const;

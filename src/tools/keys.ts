@@ -5,7 +5,7 @@ import {
   apiPost,
   apiPut,
   encPath,
-  getTailnet,
+  tailnetSegment,
   validateAndSanitizeDescription,
   validateTags,
 } from "../api.js";
@@ -30,7 +30,7 @@ export const keyTools = [
     }),
     handler: async (input: { all?: boolean }) => {
       const qs = input.all ? "?all=true" : "";
-      return apiGet(`/tailnet/${getTailnet()}/keys${qs}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/keys${qs}`);
     },
   },
   {
@@ -52,7 +52,7 @@ export const keyTools = [
         .describe("The key ID (auth key, API access token, OAuth client, or federated identity)"),
     }),
     handler: async (input: { keyId: string }) => {
-      return apiGet(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/keys/${encPath(input.keyId)}`);
     },
   },
   {
@@ -62,7 +62,8 @@ export const keyTools = [
     annotations: {
       title: "Create key",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Mints a standing credential (scopes incl. "all") whose secret is never returned again.
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: true,
     },
@@ -202,7 +203,7 @@ export const keyTools = [
         }
       }
 
-      return apiPost(`/tailnet/${getTailnet()}/keys`, body);
+      return apiPost(`/tailnet/${tailnetSegment()}/keys`, body);
     },
   },
   {
@@ -232,7 +233,7 @@ export const keyTools = [
         .describe("The key ID to delete (auth key, API access token, OAuth client, or federated identity)"),
     }),
     handler: async (input: { keyId: string }) => {
-      return apiDelete(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`);
+      return apiDelete(`/tailnet/${tailnetSegment()}/keys/${encPath(input.keyId)}`);
     },
   },
   {
@@ -242,7 +243,8 @@ export const keyTools = [
     annotations: {
       title: "Update key",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Can widen an existing OAuth client's scopes/tags.
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
     },
@@ -294,7 +296,7 @@ export const keyTools = [
       // key type is not a schema input because it cannot change, so read
       // it from the key itself first. The GET also tells us whether the
       // caller's federated-only fields are valid for this key.
-      const current = await apiGet(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`);
+      const current = await apiGet(`/tailnet/${tailnetSegment()}/keys/${encPath(input.keyId)}`);
       if (!current.ok) {
         return {
           ok: false,
@@ -337,7 +339,7 @@ export const keyTools = [
         const value = body[field] !== undefined ? body[field] : currentKey?.[field];
         if (value !== undefined) putBody[field] = value;
       }
-      return apiPut(`/tailnet/${getTailnet()}/keys/${encPath(input.keyId)}`, putBody);
+      return apiPut(`/tailnet/${tailnetSegment()}/keys/${encPath(input.keyId)}`, putBody);
     },
   },
   // --- OAuth Apps (device provisioning) ---
@@ -359,7 +361,8 @@ export const keyTools = [
     annotations: {
       title: "Create OAuth app",
       readOnlyHint: false,
-      destructiveHint: false,
+      // Returns a client secret that cannot be retrieved again.
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: true,
     },
@@ -394,7 +397,7 @@ export const keyTools = [
       if (input.allowedNodeAttributes !== undefined) body.allowedNodeAttributes = input.allowedNodeAttributes;
       // `redirectUris` in the request, `redirectURIs` in the response -- per
       // Tailscale's device-provisioning docs (checked 2026-12).
-      return apiPost(`/tailnet/${getTailnet()}/oauth-apps`, body);
+      return apiPost(`/tailnet/${tailnetSegment()}/oauth-apps`, body);
     },
   },
   {
@@ -412,7 +415,7 @@ export const keyTools = [
       appId: z.string().trim().min(1).describe("The OAuth app ID returned by tailscale_create_oauth_app"),
     }),
     handler: async (input: { appId: string }) => {
-      return apiGet(`/tailnet/${getTailnet()}/oauth-apps/${encPath(input.appId)}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/oauth-apps/${encPath(input.appId)}`);
     },
   },
   {
@@ -431,7 +434,7 @@ export const keyTools = [
     // caller believe it had paged through the list when it had not.
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/oauth-apps`);
+      return apiGet(`/tailnet/${tailnetSegment()}/oauth-apps`);
     },
   },
   {
@@ -455,7 +458,7 @@ export const keyTools = [
       appId: z.string().trim().min(1).describe("The OAuth app ID to delete (see tailscale_list_oauth_apps)"),
     }),
     handler: async (input: { appId: string }) => {
-      return apiDelete(`/tailnet/${getTailnet()}/oauth-apps/${encPath(input.appId)}`);
+      return apiDelete(`/tailnet/${tailnetSegment()}/oauth-apps/${encPath(input.appId)}`);
     },
   },
 ] as const;

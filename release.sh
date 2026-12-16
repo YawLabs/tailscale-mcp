@@ -661,8 +661,10 @@ step 2 "Build + Test"
 # regression that runs only a subset of test files still exits 0 -- the
 # shrunken total is the only visible signal (the unquoted-glob form of the
 # test script had exactly this failure mode under POSIX sh). Bump the floor
-# when the suite grows.
-TEST_FLOOR=1600
+# when the suite grows: the suite stood at 2346 tests when this floor was set
+# (the `tests N` summary line from `npm test`), so raise TEST_FLOOR only after
+# the suite passes at a higher count.
+TEST_FLOOR=2300
 TEST_LOG=$(mktemp)
 npm test 2>&1 | tee "$TEST_LOG" || { rm -f "$TEST_LOG"; fail "Tests failed"; }
 TEST_COUNT=$(test_count_from_log "$TEST_LOG")

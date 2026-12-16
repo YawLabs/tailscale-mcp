@@ -212,4 +212,35 @@ describe("full-pass tools-a fixes", () => {
       assert.equal(sent.s3RoleArn, "arn:aws:iam::1:role/r");
     });
   });
+
+  describe("ACL schema input caps", () => {
+    it("caps the policy text at 256 KiB on validate, update and preview", async () => {
+      // All three send the policy as the request body, so a cap on only one of
+      // them leaves the other two as the oversized-body path.
+      const { aclTools } = await import("./tools/acl.js");
+      const atCap = "a".repeat(256 * 1024);
+      const overCap = `${atCap}a`;
+      const cases: Array<[string, Record<string, unknown>]> = [
+        ["tailscale_validate_acl", {}],
+        ["tailscale_update_acl", { etag: '"e1"' }],
+        ["tailscale_preview_acl", { type: "user", previewFor: "alice@example.com" }],
+      ];
+      for (const [name, extra] of cases) {
+        const schema = findTool(aclTools, name).inputSchema;
+        assert.equal(schema.safeParse({ ...extra, policy: atCap }).success, true, `${name}: 256 KiB must pass`);
+        assert.equal(schema.safeParse({ ...extra, policy: overCap }).success, false, `${name}: 256 KiB + 1 must fail`);
+      }
+    });
+
+    it("caps an explicit diff principals list at 250", async () => {
+      // Each principal costs two preview requests, so an explicit list is the
+      // caller-driven fan-out; the schema cap is what bounds it before any
+      // request goes out.
+      const { aclTools } = await import("./tools/acl.js");
+      const schema = findTool(aclTools, "tailscale_diff_acl_access").inputSchema;
+      const principals = (n: number) => Array.from({ length: n }, (_, i) => `user${i}@example.com`);
+      assert.equal(schema.safeParse({ policy: "{}", principals: principals(250) }).success, true);
+      assert.equal(schema.safeParse({ policy: "{}", principals: principals(251) }).success, false);
+    });
+  });
 });

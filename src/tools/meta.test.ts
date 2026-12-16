@@ -89,10 +89,61 @@ describe("explainTool", () => {
     assert.equal((r as { toEnable: string }).toEnable, "unset TAILSCALE_READONLY");
   });
 
+  it("blames the unresolved load filter ahead of readonly when both are set", () => {
+    // Unsetting TAILSCALE_READONLY would NOT restore writes while the load knob is
+    // unresolved (filterTools forces the write scope empty), so the catalog must
+    // send the operator to the load knob -- the operative cause -- not to readonly.
+    const r = explainTool("delete_device", {
+      ...state({ readonlyMode: true, profileEnv: "minmal", loadFilterUnresolved: true }),
+      registeredNames: new Set(["list_devices", "get_dns", "get_audit"]),
+    }) as unknown as { reason: string; toEnable: string };
+    assert.match(r.reason, /TAILSCALE_PROFILE did not resolve to a known value, so writes are withheld/);
+    assert.doesNotMatch(r.reason, /TAILSCALE_READONLY/);
+    assert.match(r.toEnable, /TAILSCALE_PROFILE/);
+    assert.doesNotMatch(r.toEnable, /unset TAILSCALE_READONLY/);
+    // An all-unknown TAILSCALE_TOOLS names that knob instead of the profile.
+    const tools = explainTool("delete_device", {
+      ...state({ readonlyMode: true, toolsEnv: "devises", toolsIgnored: true, loadFilterUnresolved: true }),
+      registeredNames: new Set(["list_devices", "get_dns", "get_audit"]),
+    }) as unknown as { reason: string };
+    assert.match(tools.reason, /TAILSCALE_TOOLS did not resolve/);
+    assert.doesNotMatch(tools.reason, /TAILSCALE_READONLY/);
+  });
+
   it("names the opt-in for a group that is off rather than a load filter", () => {
     const r = explainTool("local_status", state());
     assert.match((r as { reason: string }).reason, /opt-in and is not enabled/);
     assert.equal((r as { toEnable: string }).toEnable, "set TAILSCALE_LOCAL_CLI=1");
+  });
+
+  it("names the missing binary when the local-cli remedy cannot work without one", () => {
+    // The opt-in alone registers nothing on a machine with no tailscale CLI, so
+    // an operator sent only to TAILSCALE_LOCAL_CLI=1 comes back with the same
+    // empty group. The probe is optional; `false` is the only value that adds
+    // the install step (undefined/true keep the plain wording above).
+    const r = explainTool("local_status", state({ localCliBinaryAvailable: false })) as unknown as {
+      reason: string;
+      toEnable: string;
+    };
+    assert.match(r.reason, /not enabled/);
+    assert.match(r.reason, /tailscale.*not found on this machine/);
+    assert.equal(r.toEnable, "install Tailscale (tailscale CLI not found), then set TAILSCALE_LOCAL_CLI=1");
+    // The load-filter step still rides along when it is also needed.
+    const both = explainTool(
+      "local_status",
+      state({ localCliBinaryAvailable: false, toolsEnv: "devices" }),
+    ) as unknown as { toEnable: string };
+    assert.equal(
+      both.toEnable,
+      'install Tailscale (tailscale CLI not found), then set TAILSCALE_LOCAL_CLI=1, and add "local-cli" to TAILSCALE_TOOLS',
+    );
+    // An unknown or positive probe leaves the existing wording alone.
+    for (const localCliBinaryAvailable of [undefined, true]) {
+      assert.equal(
+        (explainTool("local_status", state({ localCliBinaryAvailable })) as unknown as { toEnable: string }).toEnable,
+        "set TAILSCALE_LOCAL_CLI=1",
+      );
+    }
   });
 
   it("adds the load-filter step when TAILSCALE_TOOLS would still exclude the opted-in group", () => {
@@ -133,6 +184,80 @@ describe("explainTool", () => {
   it("trims a padded tool name rather than reporting it nonexistent", () => {
     const r = explainTool("  delete_device  ", state());
     assert.equal(r.available, true);
+  });
+
+  it("blames the unresolved load filter for withheld writes, not the write gate or a bug", () => {
+    // filterTools withholds every write fail-closed when the load knob did not
+    // resolve. That is the operative cause even with TAILSCALE_WRITE_GROUPS unset
+    // (which would otherwise read as the unreachable bug-report branch).
+    const r = explainTool("delete_device", {
+      ...state({ profileEnv: "minmal", loadFilterUnresolved: true }),
+      registeredNames: new Set(["list_devices", "get_dns", "set_dns", "get_audit"]),
+    }) as unknown as { reason: string; toEnable: string };
+    assert.match(r.reason, /TAILSCALE_PROFILE/);
+    assert.match(r.reason, /did not resolve to a known value, so writes are withheld/);
+    assert.match(r.toEnable, /TAILSCALE_PROFILE to one of: minimal, core, full/);
+    assert.doesNotMatch(r.toEnable, /please report this/, "this is a config problem, not a bug");
+    // Same cause wins over a configured write gate, which was overridden by the
+    // unresolved load filter rather than being the operative knob.
+    const granted = explainTool("delete_device", {
+      ...state({ profileEnv: "minmal", loadFilterUnresolved: true, writeGroupsEnv: "dns" }),
+      registeredNames: new Set(["list_devices", "get_dns", "set_dns", "get_audit"]),
+    }) as unknown as { reason: string };
+    assert.match(granted.reason, /did not resolve/);
+    assert.doesNotMatch(granted.reason, /TAILSCALE_WRITE_GROUPS is set/);
+    // An all-unknown TAILSCALE_TOOLS names that knob instead.
+    const tools = explainTool("delete_device", {
+      ...state({ toolsEnv: "devises", toolsIgnored: true, loadFilterUnresolved: true }),
+      registeredNames: new Set(["list_devices", "get_dns", "set_dns", "get_audit"]),
+    }) as unknown as { reason: string };
+    assert.match(tools.reason, /TAILSCALE_TOOLS did not resolve/);
+  });
+
+  it("falls back to a generic remedy when loadFilterUnresolved carries no knob env", () => {
+    // A caller can construct CatalogState with loadFilterUnresolved set but neither
+    // profileEnv nor toolsIgnored populated; the remedy must not invent a knob name.
+    const r = explainTool("delete_device", {
+      ...state({ loadFilterUnresolved: true }),
+      registeredNames: new Set(["list_devices", "get_dns", "set_dns", "get_audit"]),
+    }) as unknown as { reason: string; toEnable: string };
+    assert.match(r.reason, /did not resolve to a known value, so writes are withheld/);
+    assert.equal(r.toEnable, "correct the load filter environment variable");
+  });
+
+  it("prefers filterTools' appliedLoadFilter over re-deriving it from raw env", () => {
+    // Passed through by index.ts, so the catalog's answer cannot drift from what
+    // filterTools decided -- even when the raw env would derive something else.
+    const noDevices = new Set(["get_dns", "set_dns", "get_audit"]);
+    const passed = explainTool("delete_device", {
+      ...state({ toolsEnv: "devices", appliedLoadFilter: null }),
+      registeredNames: noDevices,
+    }) as unknown as { reason: string };
+    assert.doesNotMatch(passed.reason, /TAILSCALE_TOOLS is set to/, "appliedLoadFilter=null means it did not filter");
+    // Absent field falls back to the raw-env derivation, so old fixtures keep working.
+    const derived = explainTool("delete_device", {
+      ...state({ toolsEnv: "devices" }),
+      registeredNames: noDevices,
+    }) as unknown as { reason: string };
+    assert.match(derived.reason, /TAILSCALE_TOOLS is set to "devices"/);
+  });
+
+  it("answers for the catalog tool itself, which is registered outside the registry", () => {
+    // tailscale_tool_groups is not a member of fullRegistry, so the scan below
+    // used to fall through to "no tool by that name exists" -- the catalog
+    // denying its own existence. It is always registered, so it reports as such.
+    const r = explainTool("tailscale_tool_groups", state()) as unknown as {
+      tool: string;
+      available: boolean;
+      group: string;
+      kind: string;
+      reason: string;
+    };
+    assert.equal(r.available, true);
+    assert.equal(r.group, "(catalog)");
+    assert.equal(r.kind, "read");
+    assert.match(r.reason, /registered and callable/);
+    assert.ok(!/no tool by that name exists/.test(r.reason));
   });
 });
 

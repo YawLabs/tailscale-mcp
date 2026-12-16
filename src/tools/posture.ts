@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiDelete, apiGet, apiPatch, apiPost, encPath, getTailnet } from "../api.js";
+import { apiDelete, apiGet, apiPatch, apiPost, encPath, tailnetSegment } from "../api.js";
 import { parseGroupList } from "../filter.js";
 
 // Static snapshot of Tailscale's supported posture-integration providers, using
@@ -86,7 +86,7 @@ export const postureTools = [
     },
     inputSchema: z.object({}),
     handler: async () => {
-      return apiGet(`/tailnet/${getTailnet()}/posture/integrations`);
+      return apiGet(`/tailnet/${tailnetSegment()}/posture/integrations`);
     },
   },
   {
@@ -159,7 +159,7 @@ export const postureTools = [
       if (input.clientId !== undefined) body.clientId = input.clientId;
       if (input.tenantId !== undefined) body.tenantId = input.tenantId;
       if (input.cloudId !== undefined) body.cloudId = input.cloudId;
-      return apiPost(`/tailnet/${getTailnet()}/posture/integrations`, body);
+      return apiPost(`/tailnet/${tailnetSegment()}/posture/integrations`, body);
     },
   },
   {

@@ -23,6 +23,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The oam floor is now 0.25.0, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node). Verified on oam 0.25.0: full MCP handshake from the shipped bundle and through the launcher, 98 admin-API tools plus `tailscale_tool_groups`, 4 resources, clean stdout. 0.25.0 is a package-manager release (`oam add`/`install`/`update`/`remove`, `.npmrc`, the registry client) plus the `oam_explain` catalogue; `oam run`, `oam compile`, `oam check` and the node-flag tables are unchanged from 0.24.0.
+- The Yaw MCP floor is now 1.2.10 (`YAW_MCP_MIN` and the README claim; the `@yawlabs/mcp-compliance` reference range is `0.21.5`, which 1.2.10 pins). Since 1.1.18, yaw-mcp's new `readOnly: true` policy refuses any tool whose `readOnlyHint` is not exactly `true` (fail-closed on a missing hint), `confirmDestructive: true` prompts on tools annotated `destructiveHint: true`, tool-surface pinning warns when the served tool set changes, and `mcp_connect_exec` v2 adds `$ref`/`pick`/`forEach`/`parallel`/`dryRun`. Every write tool here carries `readOnlyHint: false` (so a `readOnly: true` policy withholds all of them) and the 37 `destructiveHint: true` tools now prompt under `confirmDestructive`; `mcp-compliance` 0.21.5 grades an empty `text: ""` content field as content and its refreshed 2026-07-28 schema changes descriptions only, so no change was needed here.
+- `TAILSCALE_REQUIRE_APPROVAL=1` now forces confirmation for 19 tools (up from 11), adding `tailscale_create_key`, `tailscale_create_oauth_app`, `tailscale_create_org_tailnet`, `tailscale_create_webhook`, `tailscale_set_contacts`, `tailscale_update_key`, `tailscale_update_tailnet_settings` and `tailscale_update_user_role` — each mints a secret that cannot be retrieved again or grants standing privilege the caller cannot undo.
+- `destructiveHint: true` is now declared on 9 more tools (37 total), including `tailscale_set_service_device_approval` (which takes a service offline for that device); `tailscale_update_tailnet_settings` and `tailscale_set_contacts` are classified destructive too.
+- `tailscale_update_service` now reads the current service and merges the provided fields before the PUT, so it no longer clears ports, tags or comment when you pass only some; a 404 on that read (the service does not exist yet) proceeds to the create-or-update PUT instead of failing the call, and a failed read for any other status still aborts without writing.
+- `tailscale_status` reports `connected: true` only when both the devices and settings requests succeed.
+- A cancelled MCP tool call now stops retrying and aborts the in-flight HTTP request and any local-CLI child promptly instead of finishing the work in the background.
+- A tool call that fails with an empty error body now reports `HTTP <status>` instead of "Unknown error".
+- A local-CLI call that times out waiting for a concurrency slot has its own failure kind (`queue-timeout`) and no longer carries the slow-status retry hint.
+- `tailscale_tool_groups` can explain itself (`toolName: "tailscale_tool_groups"` reports available) instead of claiming the catalog tool does not exist.
+- The `tailscale://tailnet/dns` resource now reads the unified `/dns/configuration` endpoint in one request instead of four per-setting reads.
+- The duplicated concurrency-slot queue in the API client and the local-CLI runner is now one shared semaphore, with the same limits (unlimited by default; 4 for local CLI spawns).
+
+### Fixed
+- The `tailscale_tool_groups` remedy for the opt-in local-CLI group now names a missing `tailscale` binary on this machine instead of only suggesting `TAILSCALE_LOCAL_CLI=1`.
+
+### Security
+- A typo'd `TAILSCALE_PROFILE` or an all-unknown `TAILSCALE_TOOLS` now withholds every write tool (reads still load) instead of silently serving the full admin surface until the typo is corrected; a typo'd `TAILSCALE_PROFILE` overridden by a valid `TAILSCALE_TOOLS` does not withhold writes, since the profile never filtered anything.
+- The local-CLI child process no longer inherits any `TAILSCALE_*` environment variable, so admin credentials (`TAILSCALE_API_KEY`, `TAILSCALE_OAUTH_CLIENT_SECRET`) no longer reach the `tailscale` diagnostic subprocess.
+- The `deploy-acl` CLI subcommand now honors `TAILSCALE_READONLY`, `TAILSCALE_WRITE_GROUPS` and the `TAILSCALE_PROFILE` / `TAILSCALE_TOOLS` load filters (refusing to deploy unless the `acl` group is granted, loaded, and the load filter resolved), matching the filtered server.
+- `TAILSCALE_TAILNET` is now URL-encoded as a single path segment, so a custom tailnet name containing URL-significant characters (`/`, `..`, `?`, `#`) can no longer retarget or truncate requests.
+- OAuth token endpoint error bodies are capped at 200 characters in the error message, so a large proxy or gateway error page is no longer echoed in full.
+
 ## [0.28.0] -- 2026-12-14
 
 ### Added

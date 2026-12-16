@@ -3,6 +3,8 @@
  */
 
 import { envFlagOn } from "./env-flag.js";
+import { cancelled, currentRequestSignal, REQUEST_CANCELLED_ERROR } from "./request-context.js";
+import { createSlotLimiter } from "./semaphore.js";
 
 const BASE_URL = "https://api.tailscale.com/api/v2";
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -207,7 +209,7 @@ async function getOAuthAccessToken(
 
   // Deduplicate concurrent refresh requests
   if (oauthRefreshPromise) {
-    return oauthRefreshPromise;
+    return raceWithRequestSignal(oauthRefreshPromise);
   }
 
   // A caller-supplied deadline only ever shortens the default. It is the
@@ -254,6 +256,12 @@ async function getOAuthAccessToken(
         );
       };
 
+      // The shared exchange is NOT tied to any one caller's request signal: a
+      // joiner would inherit the initiator's abort and fail as well (and the
+      // whole session would lose the refresh). Each caller instead races this
+      // promise against its own signal in raceWithRequestSignal, so only the
+      // cancelled caller stops waiting; the exchange itself rides its timeout
+      // (the initiator's budget-clamped deadline).
       let res: Response;
       try {
         res = await fetch(tokenUrl, {
@@ -296,7 +304,11 @@ async function getOAuthAccessToken(
                 ? ` Targeting tailnet "${oauthTailnet}" via TAILSCALE_OAUTH_TAILNET -- that requires an OAuth client from the CREATING tailnet with the 'all' scope.`
                 : "")
             : "";
-        throw new Error(`OAuth token exchange failed (${res.status}): ${body}.${guidance}`);
+        // Capped like the non-JSON excerpt below: a proxy or gateway error page
+        // can run to kilobytes, and the whole body has no place in a message
+        // the agent reads.
+        const excerpt = body.length > 200 ? `${body.slice(0, 200)}...` : body;
+        throw new Error(`OAuth token exchange failed (${res.status}): ${excerpt}.${guidance}`);
       }
 
       // Validated, not cast. A missing access_token would otherwise be cached and sent
@@ -339,7 +351,40 @@ async function getOAuthAccessToken(
     }
   })();
 
-  return oauthRefreshPromise;
+  return raceWithRequestSignal(oauthRefreshPromise);
+}
+
+/**
+ * Race a shared promise (the OAuth exchange) against the CALLER's own request
+ * signal, so a cancelled caller stops waiting without killing the shared
+ * exchange or affecting other joiners. A rejection from the underlying promise
+ * propagates unchanged; an abort rejects with the same AbortError shape the
+ * exchange's own timeout produces, which apiRequest maps to a cancelled
+ * envelope / the caller's auth-failure path.
+ */
+function raceWithRequestSignal<T>(promise: Promise<T>): Promise<T> {
+  const signal = currentRequestSignal();
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error(REQUEST_CANCELLED_ERROR));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener("abort", onAbort);
+      reject(signal.reason ?? new Error(REQUEST_CANCELLED_ERROR));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -385,16 +430,15 @@ async function getAuthHeader(timeoutMs: number = REQUEST_TIMEOUT_MS): Promise<st
 }
 
 /**
- * The tailnet name used in `/tailnet/{name}/...` paths (and surfaced verbatim
- * in some tool responses, e.g. tailscale_status).
+ * The tailnet name as the operator configured it -- the RAW (trimmed) value,
+ * for display: surfaced verbatim in some tool responses (e.g. tailscale_status)
+ * and in error text.
  *
- * Intentionally NOT `encPath`'d: this is operator-controlled trusted env
- * (TAILSCALE_TAILNET, default "-"), never caller/tool input, so it is not a
- * path-traversal surface the way deviceId/attributeKey are. A tailnet is named
- * by its Tailnet ID ("T1234CNTRL"), by a legacy org name on a tailnet created
- * before October 2025, or by "-", none of which carry URL-significant
- * characters, so encoding would be a no-op for real values while corrupting the
- * human-readable display value. Callers interpolate the result raw.
+ * NOT for URL interpolation. Every `/tailnet/{name}/...` path must use
+ * `tailnetSegment()` instead: TAILSCALE_TAILNET is env, so a value carrying
+ * "/", "..", "?" or "#" would retarget or truncate the request rather than be
+ * sent as one segment. Encoding here would corrupt the human-readable display
+ * value, which is why the two are separate functions.
  *
  * Trimmed like every other credential-adjacent env var (see env-flag.ts): a
  * cmd.exe `set TAILSCALE_TAILNET=T1234CNTRL && ...` stores a trailing space,
@@ -403,6 +447,20 @@ async function getAuthHeader(timeoutMs: number = REQUEST_TIMEOUT_MS): Promise<st
  */
 export function getTailnet(): string {
   return process.env.TAILSCALE_TAILNET?.trim() || "-";
+}
+
+/**
+ * The tailnet as ONE URL path segment, for `/tailnet/${tailnetSegment()}/...`.
+ *
+ * Separate from `getTailnet()` because the two callers want different things:
+ * paths need the value confined to one segment, display needs the operator's
+ * own spelling. Encoding is a no-op for the real values a tailnet holds
+ * ("T1234CNTRL", an org slug, "-") and encPath's refusal of "", "." and ".."
+ * cannot fire on them (getTailnet falls back to "-" for blank input) -- the
+ * encode exists for the value that is neither, so it cannot leave its slot.
+ */
+export function tailnetSegment(): string {
+  return encPath(getTailnet());
 }
 
 /**
@@ -818,8 +876,7 @@ export interface ApiRequestOptions {
  * who don't opt in). Useful for agents that fan out aggressively against a
  * tailnet with strict per-tenant rate limits.
  */
-let inFlight = 0;
-const concurrencyQueue: Array<() => void> = [];
+const slotLimiter = createSlotLimiter();
 
 // Use Number() rather than Number.parseInt(): parseInt("3abc", 10) silently
 // returns 3, which would let typos in TAILSCALE_MAX_CONCURRENT through as a
@@ -875,79 +932,53 @@ function getRetryBaseDelayMs(): number {
   return Number.isInteger(n) && n > 0 ? n : DEFAULT_429_DELAY_MS;
 }
 
+type ConcurrencyGateOptions<T> = {
+  maxWaitMs: number;
+  requestSignal: AbortSignal | undefined;
+  onQueueTimeout: (queuedForMs: number) => T;
+  onCancelled: () => T;
+};
+
 async function withConcurrencyLimit<T>(
-  maxWaitMs: number,
-  onQueueTimeout: (queuedForMs: number) => T,
+  options: ConcurrencyGateOptions<T>,
   fn: (queuedForMs: number) => Promise<T>,
 ): Promise<T> {
+  const { maxWaitMs, requestSignal, onQueueTimeout, onCancelled } = options;
   const limit = getConcurrencyLimit();
   if (limit === 0) return fn(0);
-  let queuedForMs = 0;
-  if (inFlight >= limit) {
-    // Wait for a slot to be handed off. The releasing caller does NOT decrement
-    // inFlight when handing off, so our slot is already counted when we resume.
-    //
-    // The wait is bounded by `maxWaitMs` (what is left of the request budget).
-    // Unbounded, a call queued behind a slow one learned its budget was gone
-    // only once a slot freed -- possibly long after the MCP client had given up,
-    // which is the silence the budget exists to prevent. On timeout the waiter
-    // removes itself from the queue and never held a slot, so inFlight is left
-    // alone. The hand-off (`next()` below) and the clearTimeout run in the same
-    // synchronous step, so a waiter is either handed a slot or timed out, never
-    // both.
-    const queueStartedAt = Date.now();
-    const gotSlot = await new Promise<boolean>((resolve) => {
-      const waiter = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(
-        () => {
-          const i = concurrencyQueue.indexOf(waiter);
-          if (i !== -1) concurrencyQueue.splice(i, 1);
-          resolve(false);
-        },
-        Math.max(0, maxWaitMs),
-      );
-      concurrencyQueue.push(waiter);
-    });
-    // Handed to `fn` so a budget bail can name the queue as the cause. Measured
-    // here rather than inferred from a Date.now() delta at the call site: with
-    // no contention the two stamps land in the same millisecond, and a spurious
-    // 1ms would blame the queue for an unrelated timeout.
-    queuedForMs = Date.now() - queueStartedAt;
-    if (!gotSlot) return onQueueTimeout(queuedForMs);
-  } else {
-    inFlight++;
+  // The wait is bounded by `maxWaitMs` (what is left of the request budget) and
+  // ends early when the client cancels. On timeout the waiter removes itself
+  // from the queue and never held a slot; on abort the same, and "cancelled"
+  // is reported rather than a queue-budget message.
+  const { granted: gotSlot, waitedMs: queuedForMs } = await slotLimiter.acquireResult(limit, maxWaitMs, requestSignal);
+  if (!gotSlot) {
+    if (cancelled(requestSignal)) return onCancelled();
+    return onQueueTimeout(queuedForMs);
   }
+  // A signal that aborted in the same tick as the grant: the slot was handed
+  // over, so give it back before answering.
+  if (cancelled(requestSignal)) {
+    slotLimiter.release();
+    return onCancelled();
+  }
+  // `queuedForMs` rides into `fn` so a budget bail can name the queue as the
+  // cause, and is 0 when no queueing happened (see SlotLimiter.acquireResult).
   try {
     return await fn(queuedForMs);
   } finally {
-    const next = concurrencyQueue.shift();
-    if (next) {
-      // Direct slot hand-off: do not inFlight-- here. If we decremented and
-      // then the resumed waiter inFlight++'d, a fresh arrival could see the
-      // lower count in the microtask gap between decrement and resume, take
-      // the slot, then the waiter would also increment -- pushing total
-      // concurrent calls past `limit`. Handing the slot off atomically (no
-      // counter change across the await boundary) keeps the cap exact.
-      next();
-    } else {
-      inFlight--;
-    }
+    slotLimiter.release();
   }
 }
 
 /**
  * Reset internal concurrency state. Test-only. The semaphore counters are
  * module-level closures, so a test that injects a slow fetch and never resolves
- * it would otherwise leak `inFlight` and queue entries into the next test.
+ * it would otherwise leak in-flight count and queue entries into the next test.
  *
  * @internal
  */
 export function __resetConcurrencyStateForTests(): void {
-  inFlight = 0;
-  concurrencyQueue.length = 0;
+  slotLimiter.reset();
 }
 
 /**
@@ -1027,18 +1058,46 @@ export function __computeRetryDelayMsForTests(retryAfter: string | null, attempt
   return compute429DelayMs(retryAfter, attempt);
 }
 
+/**
+ * Backoff sleep that ends early when `signal` aborts. Resolves (never rejects)
+ * either way; the caller's next loop-top cancellation check decides the
+ * outcome, so the retry loop keeps one return path for a cancelled call.
+ */
+function sleepWithSignal(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+function requestCancelledResponse<T>(): ApiResponse<T> {
+  return { ok: false, status: 0, error: REQUEST_CANCELLED_ERROR };
+}
+
 async function executeFetch(
   method: string,
   url: string,
   headers: Record<string, string>,
   body: string | undefined,
   timeoutMs: number,
+  requestSignal?: AbortSignal,
 ) {
   return fetch(url, {
     method,
     headers,
     body,
-    signal: AbortSignal.timeout(timeoutMs),
+    // Combined so an aborted client cancels the in-flight fetch, while the
+    // per-attempt timeout keeps bounding a call nobody cancelled.
+    signal: requestSignal
+      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), requestSignal])
+      : AbortSignal.timeout(timeoutMs),
   });
 }
 
@@ -1285,6 +1344,11 @@ export async function apiRequest<T = unknown>(
   }
   const url = isAbsolute ? path : `${BASE_URL}${path}`;
 
+  // A call the client already cancelled has no reason to queue or send
+  // anything: answer at once with the cancelled envelope.
+  const requestSignal = currentRequestSignal();
+  if (cancelled(requestSignal)) return requestCancelledResponse<T>();
+
   const startedAt = Date.now();
   debugLog(`${method} ${redactUrlForLog(url)}`);
 
@@ -1301,7 +1365,19 @@ export async function apiRequest<T = unknown>(
   });
   const maxQueueWaitMs = requestBudgetMs - (Date.now() - startedAt);
 
-  return withConcurrencyLimit(maxQueueWaitMs, onQueueTimeout, async (queuedForMs) => {
+  // Concurrency wrapper options: the queue wait, the cancel signal, the
+  // timeout wording, and the cancelled envelope returned on abort.
+  const gateOptions = {
+    maxWaitMs: maxQueueWaitMs,
+    requestSignal,
+    onQueueTimeout,
+    onCancelled: (): ApiResponse<T> => requestCancelledResponse<T>(),
+  };
+  return withConcurrencyLimit(gateOptions, async (queuedForMs) => {
+    // A cancel that landed while queueing, or right after the slot was granted,
+    // must not start an OAuth exchange or a fetch. The slot is released by the
+    // wrapper's finally.
+    if (cancelled(requestSignal)) return requestCancelledResponse<T>();
     // Resolve auth inside the slot. An OAuth refresh that fires here counts
     // against TAILSCALE_MAX_CONCURRENT (otherwise it could race a concurrent
     // apiRequest fetch and bypass the cap). The refresh is dedup'd in
@@ -1325,7 +1401,15 @@ export async function apiRequest<T = unknown>(
     // with (the gateway tightening below is only reachable after an attempt,
     // which cannot happen before auth resolves).
     const authTimeoutMs = Math.min(REQUEST_TIMEOUT_MS, requestBudgetMs - (Date.now() - startedAt));
-    headers.Authorization = await getAuthHeader(authTimeoutMs);
+    try {
+      headers.Authorization = await getAuthHeader(authTimeoutMs);
+    } catch (err) {
+      // The caller's own signal aborted while waiting on the (shared) OAuth
+      // exchange: answer the cancelled envelope rather than throwing. Other
+      // joiners keep their share of the exchange.
+      if (cancelled(requestSignal)) return requestCancelledResponse<T>();
+      throw err;
+    }
 
     let res: Response | undefined;
     // Tracks the most recent transport-level failure so the "budget exhausted"
@@ -1356,6 +1440,10 @@ export async function apiRequest<T = unknown>(
     // call that never sees a gateway 5xx keeps the full budget.
     let budgetMs = requestBudgetMs;
     for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+      // Top-of-loop cancellation check: covers a client abort that landed
+      // while queued, during auth, or during an abortable backoff sleep -- the
+      // sleep resolves early and this is the single return path for it.
+      if (cancelled(requestSignal)) return requestCancelledResponse<T>();
       // Cap each attempt's fetch timeout to whatever's left of the total
       // budget. Default budget (90s) comfortably exceeds REQUEST_TIMEOUT_MS
       // (30s) so this is a no-op for typical users. Tight budgets (e.g.
@@ -1390,8 +1478,12 @@ export async function apiRequest<T = unknown>(
       const attemptStartedAt = Date.now();
       let attemptRes: Response | undefined;
       try {
-        attemptRes = await executeFetch(method, url, headers, fetchBody, attemptTimeoutMs);
+        attemptRes = await executeFetch(method, url, headers, fetchBody, attemptTimeoutMs, requestSignal);
       } catch (err) {
+        // A client abort cancels the in-flight fetch too, so it arrives here as
+        // the same AbortError a per-attempt timeout produces. Tell them apart
+        // before describeTransportError would word it "timed out".
+        if (cancelled(requestSignal)) return requestCancelledResponse<T>();
         // Transport-level failure (network error, AbortSignal.timeout, undici
         // socket reset). No Response was produced -- there is no status to
         // map and no body to read. Pre-fix this rejection escaped apiRequest
@@ -1433,7 +1525,7 @@ export async function apiRequest<T = unknown>(
         // this" rather than "we saw this". A failure that ends the call is the
         // call's own error and needs no annotation on a later status.
         priorTransportError = desc;
-        await new Promise((r) => setTimeout(r, delay));
+        await sleepWithSignal(delay, requestSignal);
         continue;
       }
 
@@ -1492,7 +1584,7 @@ export async function apiRequest<T = unknown>(
       }
       // Drain the body so the connection can be reused.
       await res.text().catch(() => undefined);
-      await new Promise((r) => setTimeout(r, delay));
+      await sleepWithSignal(delay, requestSignal);
     }
     // res is always defined here: the loop only exits via break (which sets
     // res from the most recent attemptRes) or via early return inside the
@@ -1581,6 +1673,9 @@ export async function apiRequest<T = unknown>(
       const data = JSON.parse(text) as T;
       return { ok: true, status: response.status, data, etag };
     } catch (err) {
+      // A client abort during the body read rejects text() with the same
+      // AbortError shape; report it as cancelled, not a body failure.
+      if (cancelled(requestSignal)) return requestCancelledResponse<T>();
       return {
         ok: false,
         status: response.status,

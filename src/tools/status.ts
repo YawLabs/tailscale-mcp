@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ApiResponse, apiGet, getTailnet } from "../api.js";
+import { type ApiResponse, apiGet, getTailnet, tailnetSegment } from "../api.js";
 
 /**
  * Build the data-shape returned by both the `tailscale_status` tool and the
@@ -54,8 +54,8 @@ export function fetchTailnetStatusInputs(): Promise<
   [ApiResponse<{ devices?: unknown[] }>, ApiResponse<Record<string, unknown>>]
 > {
   return Promise.all([
-    apiGet<{ devices?: unknown[] }>(`/tailnet/${getTailnet()}/devices?fields=default`),
-    apiGet<Record<string, unknown>>(`/tailnet/${getTailnet()}/settings`),
+    apiGet<{ devices?: unknown[] }>(`/tailnet/${tailnetSegment()}/devices?fields=default`),
+    apiGet<Record<string, unknown>>(`/tailnet/${tailnetSegment()}/settings`),
   ]);
 }
 
@@ -91,8 +91,11 @@ export const statusTools = [
         };
       }
 
+      // BOTH reads must succeed to call authentication valid. One 200 only proves
+      // SOME request authenticated; a devices 403/502 or a settings 403 is a
+      // broken status call however healthy the other half looked.
       const data = composeTailnetStatusData(devicesRes, settingsRes, {
-        connected: true,
+        connected: devicesRes.ok && settingsRes.ok,
         tailnet: getTailnet(),
       });
 

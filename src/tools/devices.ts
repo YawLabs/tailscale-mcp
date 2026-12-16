@@ -8,10 +8,14 @@ import {
   apiPost,
   DEVICE_ID_HINT,
   encPath,
-  getTailnet,
+  tailnetSegment,
   validateTags,
 } from "../api.js";
 import { assertRFC3339 } from "./audit.js";
+
+// Upper bound on the device count in a bulk write. Each entry fans out to its
+// own API request, so an unbounded list is an unbounded request burst.
+const MAX_BATCH_DEVICES = 500;
 
 // Validate that a string parses as `<ipv4>/<0-32>` or `<ipv6>/<0-128>`. The
 // Tailscale API is the authoritative validator for tailnet-specific rules
@@ -113,7 +117,7 @@ export const deviceTools = [
         }
       }
       const qs = params.toString();
-      return apiGet(`/tailnet/${getTailnet()}/devices${qs ? `?${qs}` : ""}`);
+      return apiGet(`/tailnet/${tailnetSegment()}/devices${qs ? `?${qs}` : ""}`);
     },
   },
   {
@@ -460,17 +464,21 @@ export const deviceTools = [
       deviceIds: z
         .array(z.string().trim().min(1))
         .min(1)
-        .describe("Device IDs to update (nodeIds preferred; legacy numeric ids also work)"),
+        .max(MAX_BATCH_DEVICES)
+        .describe(
+          `Device IDs to update (nodeIds preferred; legacy numeric ids also work; at most ${MAX_BATCH_DEVICES} per call)`,
+        ),
       authorized: z.boolean().describe("true to authorize, false to deauthorize"),
     }),
     handler: async (input: { deviceIds: string[]; authorized: boolean }) => {
       const unique = [...new Set(input.deviceIds)];
-      // Uncapped fan-out on purpose (the description promises it), unlike the
-      // serialized loop in acl.ts's tailscale_diff_acl_access: that one is a read-only
-      // diagnostic that should not be what trips rate limiting, while this
-      // write is the caller's whole intent. POST is not in api.ts's
-      // RETRYABLE_METHODS, so a 429 is not backed off -- it lands per device
-      // in `failed`, and TAILSCALE_MAX_CONCURRENT is the cap for big batches.
+      // Fan-out is bounded only by the schema's MAX_BATCH_DEVICES (and by
+      // TAILSCALE_MAX_CONCURRENT for the in-flight count), unlike the
+      // serialized loop in acl.ts's tailscale_diff_acl_access: that one is a
+      // read-only diagnostic that should not be what trips rate limiting, while
+      // this write is the caller's whole intent. POST is not in api.ts's
+      // RETRYABLE_METHODS, so a 429 is not backed off -- it lands per device in
+      // `failed`, and TAILSCALE_MAX_CONCURRENT is the cap for big batches.
       //
       // encPath is resolved per id BEFORE its POST and caught here, so an id it
       // refuses ("." or "..", which min(1) lets through) lands in `failed` like
@@ -596,7 +604,7 @@ export const deviceTools = [
       }
       const body: Record<string, unknown> = { nodes: input.nodes };
       if (input.comment !== undefined) body.comment = input.comment;
-      return apiPatch(`/tailnet/${getTailnet()}/device-attributes`, body);
+      return apiPatch(`/tailnet/${tailnetSegment()}/device-attributes`, body);
     },
   },
 ] as const;
