@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] -- 2026-12-16
+
 ### Changed
 - The oam floor is now 0.25.0, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node). Verified on oam 0.25.0: full MCP handshake from the shipped bundle and through the launcher, 98 admin-API tools plus `tailscale_tool_groups`, 4 resources, clean stdout. 0.25.0 is a package-manager release (`oam add`/`install`/`update`/`remove`, `.npmrc`, the registry client) plus the `oam_explain` catalogue; `oam run`, `oam compile`, `oam check` and the node-flag tables are unchanged from 0.24.0.
 - The Yaw MCP floor is now 1.2.10 (`YAW_MCP_MIN` and the README claim; the `@yawlabs/mcp-compliance` reference range is `0.21.5`, which 1.2.10 pins). Since 1.1.18, yaw-mcp's new `readOnly: true` policy refuses any tool whose `readOnlyHint` is not exactly `true` (fail-closed on a missing hint), `confirmDestructive: true` prompts on tools annotated `destructiveHint: true`, tool-surface pinning warns when the served tool set changes, and `mcp_connect_exec` v2 adds `$ref`/`pick`/`forEach`/`parallel`/`dryRun`. Every write tool here carries `readOnlyHint: false` (so a `readOnly: true` policy withholds all of them) and the 37 `destructiveHint: true` tools now prompt under `confirmDestructive`; `mcp-compliance` 0.21.5 grades an empty `text: ""` content field as content and its refreshed 2026-07-28 schema changes descriptions only, so no change was needed here.
