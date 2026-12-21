@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The oam floor is now 0.27.0, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node; `TAILSCALE_MCP_RUNTIME=oam` exits naming the floor). Verified on the installed oam 0.27.0 (aarch64-pc-windows-msvc): full MCP handshake from the shipped bundle and through the launcher, the same tool count as on Node, and `oam check` leaving the working directory clean. 0.27.0's changes sit outside this server's path: per-invocation lifecycle-script trust for `oam install`, new hostable node flags (`--enable-source-maps`, `--process-timeout`, `--pending-deprecation`), `process.execArgv` in argv order, `child.unref()`/`ref()`, POSIX `detached` setsid, `windowsVerbatimArguments` on non-shell Windows spawns, a capped bytecode cache, and cheaper `Hash#update` / `new URL()` / resolver lookups; `oam run`, `oam compile`, `oam check` and the `--permission` flag tables are unchanged.
+- The Yaw MCP floor is now 1.2.11 (`YAW_MCP_MIN` and the README claim; the `@yawlabs/mcp-compliance` reference stays `0.21.5`, which 1.2.11 still pins exactly). 1.2.11's changes are the gateway's own oam launch surface (its oam floor to 0.27.0, `--pending-deprecation` / `--process-timeout` hostable flags, the Windows `npx` rewrite gated on the host oam version): nothing server-side changes. Tool annotations (`readOnlyHint` / `destructiveHint`) as recorded at 1.2.10.
+- TypeScript 7.1.2 (devDependency `^7.0.2` -> `^7.1.2`): `tsc --noEmit` clean and the full suite passes unchanged.
+
 ## [0.29.0] -- 2026-12-16
 
 ### Changed
