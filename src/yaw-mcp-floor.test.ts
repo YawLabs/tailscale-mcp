@@ -46,7 +46,7 @@ describe("the Yaw MCP floor is consistent across this repo", () => {
 
 describe("check-yaw-mcp-floor catches drift", () => {
   it("passes a tree with the pinned range and a current claim", () => {
-    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.11 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.12 or newer.\n" });
     const r = runChecker(root);
     assert.equal(r.code, 0, r.out);
   });
@@ -68,7 +68,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   });
 
   it("does not require the devDependency at all", () => {
-    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.2.11 or newer.\n" }));
+    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.2.12 or newer.\n" }));
     assert.equal(r.code, 0, r.out);
   });
 
@@ -89,7 +89,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   it("does NOT flag historical mentions of older releases", () => {
     const root = fixture({
       readme:
-        "Tested with Yaw MCP 1.2.11 or newer.\n" +
+        "Tested with Yaw MCP 1.2.12 or newer.\n" +
         "Cutting @yawlabs/mcp 1.0.17 moved the grader.\n" +
         "0.20.2 is the one Yaw MCP 1.1.12 requires.\n" +
         "Yaw MCP keeps the first 100,000 bytes by default.\n" +
@@ -105,7 +105,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
     for (const readme of ["Requires Yaw MCP 1.2.11+.\n", "# x\n", undefined]) {
       const r = runChecker(fixture({ readme }));
       assert.equal(r.code, 1, r.out);
-      assert.match(r.out, /DRIFT: no "Yaw MCP 1\.2\.11 or newer" claim found/);
+      assert.match(r.out, /DRIFT: no "Yaw MCP 1\.2\.12 or newer" claim found/);
       assert.doesNotMatch(r.out, /no drift/);
     }
   });

@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The oam floor is now 0.28.0, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node; `TAILSCALE_MCP_RUNTIME=oam` exits naming the floor). Verified on the installed oam 0.28.0: full MCP handshake with 99 tools (`tailscale_tool_groups` plus the 98 admin-API tools), the same tool count from the shipped bundle (`dist/index.js`) and through the launcher (`bin/tailscale-mcp.mjs`), and `oam check` clean. 0.28.0 is a runtime and package-manager release and none of its changes touch this server's surfaces: `process.execArgv` includes the eval flag and source token, `process._eval` carries the eval source, `fork()` strips the inherited eval pair, `Hash#update` on a detached or out-of-bounds view hashes empty, `child_process` reads `windowsVerbatimArguments` once, writing `fs.open`/`openSync` drops resolver layout memos, the code-cache sweep keeps the newest-written blob even over the cap and removes the cap-evicted `.seedrej` tombstone, the HTTP pool's idle reaper checks live origins in O(1) (HashSet instead of a Vec scan per proven origin), `oam update` skips missing optional peers, `oam install` skips and prunes extraneous lockfile entries, `OAM_TRUST_FILE` naming a missing file reports `OAM-PKG0007`, and `OAM_STRICT_SCRIPTS` no longer fails a completed `oam remove`; the hostable node-flag tables are byte-identical to 0.27.0. The proven-origin `FRESH_GATE` rework landed in 0.27.0, not 0.28.0.
+- The Yaw MCP floor is now 1.2.12 (`YAW_MCP_MIN` and the README claim; the `@yawlabs/mcp-compliance` reference stays `0.21.5`, which 1.2.12 still pins exactly). 1.2.12's changes are `yaw-mcp logs --follow` rotation-gap fix and its own oam floor move to 0.28.0: nothing server-side changes and no code change is needed here.
+- TypeScript is already `^7.1.2` (7.1.2 installed), the floor this change was verified against: `tsc --noEmit` clean and the full suite passing (2360 tests, 0 failures, 1 skipped).
+
 ## [0.29.1] -- 2026-12-21
 
 ### Changed
