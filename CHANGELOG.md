@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The oam floor is now 0.29.0, the latest oam release: the `tailscale-mcp` command no longer runs the server on an older oam (it hands off to a newer oam or to Node; `TAILSCALE_MCP_RUNTIME=oam` exits naming the floor). Verified on the installed oam 0.29.0 (`oam --version` -> "oam 0.29.0"): full MCP handshake with 99 tools (`tailscale_tool_groups` plus the 98 admin-API tools), the same tool count from the shipped bundle (`dist/index.js`) and through the launcher (`bin/tailscale-mcp.mjs`), and `oam check` clean. 0.29.0 changes no runtime behavior this server touches: the v0.28.0..v0.29.0 diff is conformance-harness only (`xtask/` -- the #546 watchdog-probe distinction and two HTTP/2 GOAWAY cases), with every `crates/` runtime file byte-identical between the tags (measured on the local oam checkout), so no code change is needed and 0.28.0's re-measured notes hold unchanged.
+- The Yaw MCP floor is now 1.2.13 (`YAW_MCP_MIN` and the README claim; the `@yawlabs/mcp-compliance` reference stays `0.21.5`, which 1.2.13 still pins exactly). 1.2.13's changes are the gateway's own oam floor moving to 0.29.0 plus re-measured 0.29.0 notes: nothing server-side changes and no code change is needed here.
+- TypeScript is already `^7.1.2` (7.1.2 installed, npm latest), the floor this change was verified against: `tsc --noEmit` clean and the full suite passing (2360 tests, 0 failures, 1 skipped).
+
 ## [0.29.2] -- 2026-12-21
 
 ### Changed
