@@ -13,7 +13,34 @@ import { get, PATTERNS } from "./_shared.mjs";
  *  - the tool builds filters with URLSearchParams.set (devices.ts:69), which
  *    REPLACES. An agent asking for two tags therefore silently sends one. If
  *    the API takes a repeated parameter, that is a real bug and not a doc fix.
+ *
+ * Steps 1 and 2 also derive the presence of the device fields
+ * tailscale_find_devices reads (expires, keyExpiryDisabled, connectedToControl,
+ * lastSeen, authorized, os, tags, addresses, name, hostname): booleans only, so
+ * the fixture says whether `fields=all` actually returns what the client-side
+ * predicates need.
  */
+
+/** Presence-only report of the fields tailscale_find_devices reads, union over the returned devices. */
+function deviceFieldPresence(parsed) {
+  const devices = Array.isArray(parsed?.devices) ? parsed.devices.filter((d) => d && typeof d === "object") : [];
+  const present = (key) => devices.some((d) => d[key] !== undefined);
+  return {
+    deviceCount: devices.length,
+    hasConnectedToControl: present("connectedToControl"),
+    hasLastSeen: present("lastSeen"),
+    hasExpires: present("expires"),
+    hasKeyExpiryDisabled: present("keyExpiryDisabled"),
+    hasAuthorized: present("authorized"),
+    hasOs: present("os"),
+    hasTags: present("tags"),
+    hasAddresses: present("addresses"),
+    hasName: present("name"),
+    hasHostname: present("hostname"),
+    hasNodeId: present("nodeId"),
+    hasId: present("id"),
+  };
+}
 export default {
   probeId: "P12-devices-fields-projection",
   settles: ["C-devices-fields"],
@@ -55,7 +82,9 @@ export default {
         path: "/tailnet/{T}/devices",
         body: null,
         tool: { module: "tools/devices.js", name: "tailscale_list_devices", input: {} },
-        expect: "The default projection. Its keySets map is the baseline every other arm is compared against.",
+        derive: deviceFieldPresence,
+        expect:
+          "The default projection. Its keySets map is the baseline every other arm is compared against; derive says which fields tailscale_find_devices reads are already present here.",
       },
       {
         n: 2,
@@ -64,7 +93,9 @@ export default {
         path: "/tailnet/{T}/devices?fields=all",
         body: null,
         tool: { module: "tools/devices.js", name: "tailscale_list_devices", input: { fields: "all" } },
-        expect: "The documented value. Which keys does it add over the default?",
+        derive: deviceFieldPresence,
+        expect:
+          "The documented value. Which keys does it add over the default? derive should show expires/keyExpiryDisabled/connectedToControl present, which is what tailscale_find_devices requires from fields=all.",
       },
       {
         n: 3,

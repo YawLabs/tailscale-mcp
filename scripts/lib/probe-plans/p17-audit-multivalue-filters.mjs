@@ -59,7 +59,8 @@ export default {
         path: `/tailnet/{T}/logging/configuration?${range}`,
         body: null,
         tool: { module: "tools/audit.js", name: "tailscale_get_audit_log", input: { start, end } },
-        expect: "200 and a non-zero entry count. With zero entries every filter arm below is inconclusive.",
+        expect:
+          "200 and a non-zero entry count. With zero entries every filter arm below is inconclusive. This fixture's keySets `$.logs[]` is also the audit entry field-name answer: it is the union of keys across the returned entries, which settles whether entries carry `eventType`/`event` or only target.type/action, and which timestamp key (`created`, `timestamp`, ...) exists -- the two assumptions tailscale_get_audit_log's summary mode makes.",
       },
       {
         n: 2,
