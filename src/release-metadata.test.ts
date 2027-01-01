@@ -702,3 +702,61 @@ describe("release.sh MCP Registry calls", () => {
     assert.match(releaseSh, /^MCP_TIMEOUT_READY=""$/m);
   });
 });
+
+describe("server.json against the MCP Registry's field limits", () => {
+  // v0.18.0 of postgres-mcp hit this in production: the registry checks these
+  // fields at publish, which runs AFTER npm publish, so a violation leaves the
+  // version live on npm with no registry entry until a re-run. release.sh
+  // checks the same fields before the version bump; this keeps `npm test`
+  // honest about them too. Numbers from the 2025-12-11 schema server.json
+  // declares; lengths are CODE POINTS, which is what JSON Schema maxLength
+  // counts.
+  const pkg = readJson("package.json");
+  const server = readJson("server.json");
+  const releaseSh = readFileSync(resolve(repoRoot, "release.sh"), "utf-8");
+
+  it("has a 1-100 code point description", () => {
+    const length = typeof server.description === "string" ? [...server.description].length : -1;
+    assert.ok(
+      length >= 1 && length <= 100,
+      `server.json description is ${length} code points; the registry allows 1-100`,
+    );
+  });
+
+  it("has a 1-100 code point title when it declares one", () => {
+    if (server.title === undefined) return;
+    const length = typeof server.title === "string" ? [...server.title].length : -1;
+    assert.ok(length >= 1 && length <= 100, `server.json title is ${length} code points; the registry allows 1-100`);
+  });
+
+  it("has a registry name in the namespace pattern, 3-200 code points", () => {
+    const name = String(server.name);
+    const length = [...name].length;
+    assert.match(name, /^[a-zA-Z0-9.-]+\/[a-zA-Z0-9._-]+$/, "name must be namespace/server");
+    assert.ok(length >= 3 && length <= 200, `name is ${length} code points; the registry allows 3-200`);
+    assert.equal(server.name, pkg.mcpName, "server.json name must equal package.json mcpName");
+  });
+
+  it("declares the npm package by its package.json name, over stdio", () => {
+    const packages = server.packages as Array<{
+      identifier?: string;
+      registryType?: string;
+      transport?: { type?: string };
+    }>;
+    assert.equal(packages[0]?.registryType, "npm");
+    assert.equal(packages[0]?.identifier, pkg.name);
+    assert.equal(packages[0]?.transport?.type, "stdio");
+  });
+
+  it("release.sh checks these limits before the version bump", () => {
+    const guard = releaseSh.indexOf("REGISTRY_FIELD_ERRS=$(node -e");
+    assert.ok(guard > 0, "release.sh: no MCP Registry field-limit guard found");
+    const bumpAt = releaseSh.indexOf('npm version "$VERSION" --no-git-tag-version');
+    assert.ok(bumpAt > 0, "release.sh: version bump not found");
+    assert.ok(guard < bumpAt, "the field-limit guard must run before the version bump dirties the tree");
+    assert.match(releaseSh, /dLen > 100/, "the guard must enforce the 100-code-point description cap");
+    assert.match(releaseSh, /tLen > 100/, "the guard must enforce the 100-code-point title cap");
+    assert.match(releaseSh, /registryType !== "npm"/, "the guard must check packages[0].registryType");
+    assert.match(releaseSh, /server\.json violates the MCP Registry schema/, "the guard must fail the release");
+  });
+});
