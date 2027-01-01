@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] -- 2026-12-31
+
 ### Added
 - `tailscale_find_devices` (devices group, 17 -> 18): one read-only call over the tailnet device list with client-side predicates the API cannot express — `query` (name/hostname/address substring), `os`, `tag`, `authorized`, `staleDays` (a device connected now is never stale; a never-seen device counts as stale), `expiringWithinDays` (skips `keyExpiryDisabled`, includes past-due expiries), `keyExpiryDisabled` — plus `select` projection and a `limit` (default 100, max 500) with `totalDevices`/`matched`/`truncated` reporting.
 - `tailscale_apply_acl` (acl group, 5 -> 6): the guarded ACL path in one call — strips the get-ACL ETag footer, validates the policy, runs the same access diff as `tailscale_diff_acl_access`, and refuses the write if anyone would lose access or the comparison could not cover everyone (failed previews, cap, 60s budget, auth stop) unless `allowAccessLoss: true` or `skipAccessCheck: true`. Added to `FORCED_APPROVAL_TOOLS`.
