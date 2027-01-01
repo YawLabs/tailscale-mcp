@@ -169,6 +169,22 @@ export default {
       { n: 9, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps/{B}", body: null },
       {
         n: 10,
+        arm: "spec",
+        method: "PUT",
+        path: "/tailnet/{T}/oauth-apps/{B}",
+        body: {
+          name: "yaw-probe-c9-b3",
+          description: "yaw probe c9 update",
+          redirectUris: ["https://example.com/yaw-probe/callback3"],
+          scopes: ["auth_keys:create:once"],
+        },
+        expect:
+          "The PUT body tailscale_update_oauth_app actually sends: the request-side `redirectUris` (lowercase i) plus the merged name/description/scopes. Does the update accept the lowercase key, and are the new redirects stored? Step 11 reads them back. Raw arm, not a tool arm: the pinned dist predates the tool; once it ships, this can become a tool arm.",
+        note: "Settles the update half of the casing question (create was steps 3/5): step 8 PUT `redirectURIs` is the spec spelling, this is the tool spelling.",
+      },
+      { n: 11, arm: "observe", method: "GET", path: "/tailnet/{T}/oauth-apps/{B}", body: null },
+      {
+        n: 12,
         arm: "cleanup",
         method: "DELETE",
         path: "/tailnet/{T}/oauth-apps/{id}",
