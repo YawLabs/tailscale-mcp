@@ -1,5 +1,54 @@
 import { z } from "zod";
 import { apiGet, apiPatch, apiPost, apiPut, tailnetSegment } from "../api.js";
+import { dryRunResponse } from "../dry-run.js";
+
+// The top-level fields of the API's unified DNS configuration object (the Go
+// client's DNSConfiguration struct). Only these are carried over from a merge
+// read into the write body.
+const DNS_CONFIG_FIELDS = ["nameservers", "searchPaths", "splitDNS", "preferences"] as const;
+
+type JsonRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Overlay the caller's supplied fields onto the current DNS configuration.
+ *
+ * `preferences` is an object of independent booleans, so it is merged key by
+ * key: supplying `magicDNS` must not reset `overrideLocalDNS`. The other three
+ * fields are collections (nameservers, searchPaths, splitDNS) and merging
+ * collections is ambiguous -- a union of nameservers, or a deep-merge of a
+ * splitDNS map, has no single obviously-right answer (does a supplied domain
+ * list extend or replace the existing resolvers for that domain?) -- so a
+ * supplied collection REPLACES the current one wholesale, and an omitted one is
+ * kept as it was.
+ */
+function mergeDnsConfiguration(current: JsonRecord, supplied: JsonRecord): JsonRecord {
+  const merged: JsonRecord = {};
+  for (const field of DNS_CONFIG_FIELDS) {
+    if (current[field] !== undefined) merged[field] = current[field];
+  }
+  for (const field of DNS_CONFIG_FIELDS) {
+    const value = supplied[field];
+    if (value === undefined) continue;
+    if (field !== "preferences") {
+      // Collection field: the supplied value replaces the current one wholesale.
+      merged[field] = value;
+      continue;
+    }
+    const currentPreferences = isRecord(current.preferences) ? current.preferences : {};
+    const suppliedPreferences: JsonRecord = {};
+    if (isRecord(value)) {
+      for (const [prefKey, prefValue] of Object.entries(value)) {
+        if (prefValue !== undefined) suppliedPreferences[prefKey] = prefValue;
+      }
+    }
+    merged.preferences = { ...currentPreferences, ...suppliedPreferences };
+  }
+  return merged;
+}
 
 export const dnsTools = [
   {
@@ -193,12 +242,13 @@ export const dnsTools = [
   {
     name: "tailscale_set_dns_configuration",
     description:
-      "Set the unified DNS configuration for your tailnet in a single call. Replaces all DNS settings (nameservers, search paths, split DNS, MagicDNS preference). This is a replace-all endpoint: pass every top-level field you want to keep, because a field you omit may be cleared rather than left alone.\n\nThe request body uses the API's own field names: nameservers (array of {address, useWithExitNode?}), splitDNS (domain -> array of resolver objects), searchPaths (array of strings), preferences ({magicDNS, overrideLocalDNS}).",
+      "Set the unified DNS configuration for your tailnet in a single call. Replaces all DNS settings (nameservers, search paths, split DNS, MagicDNS preference). This is a replace-all endpoint: pass every top-level field you want to keep, because a field you omit may be cleared rather than left alone.\n\nThe request body uses the API's own field names: nameservers (array of {address, useWithExitNode?}), splitDNS (domain -> array of resolver objects), searchPaths (array of strings), preferences ({magicDNS, overrideLocalDNS}).\n\nRead-merge mode: pass merge: true to read the current configuration first and overlay only the fields you supply, so fields you omit are kept. In that mode `preferences` is merged key by key (supplying magicDNS leaves overrideLocalDNS alone), while nameservers, searchPaths and splitDNS are replaced wholesale by the value you supply -- merging collections is ambiguous, so a supplied collection becomes the complete new value and an omitted one is kept as-is. If the read fails, its error envelope is returned and nothing is written. Merge also FAILS CLOSED when the read succeeds but is unusable (an empty or unexpected body with none of nameservers, searchPaths, splitDNS, preferences): an ok:false error is returned and no POST is sent, rather than merging against an empty object and wiping the omitted fields.\n\nPass dryRun: true to preview: no write is sent, and the exact body that would be POSTed is returned under `body` (with the merged body computed when merge is true).",
     annotations: {
       title: "Set DNS configuration (unified)",
       readOnlyHint: false,
       // Replace-all across every DNS setting at once -- a superset of the wipe
-      // the individual setters above can do.
+      // the individual setters above can do. The merge mode narrows this to the
+      // supplied fields, but the supplied ones still overwrite.
       destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true,
@@ -233,6 +283,16 @@ export const dnsTools = [
         })
         .optional()
         .describe("DNS preferences"),
+      merge: z
+        .boolean()
+        .optional()
+        .describe(
+          "Read the current configuration first and overlay the fields supplied here onto it, so omitted fields are kept. `preferences` merges key by key; nameservers, searchPaths and splitDNS replace the current value wholesale when supplied. Default false (replace-all).",
+        ),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe("Validate and report the body that would be POSTed without sending the write. Default false."),
     }),
     // Body shape from the official Go client's DNSConfiguration struct
     // (tailscale-client-go-v2 dns.go): nameservers, splitDNS, searchPaths,
@@ -244,17 +304,49 @@ export const dnsTools = [
       searchPaths?: string[];
       splitDNS?: Record<string, { address: string; useWithExitNode?: boolean }[]>;
       preferences?: { magicDNS?: boolean; overrideLocalDNS?: boolean };
+      merge?: boolean;
+      dryRun?: boolean;
     }) => {
-      const body: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(input)) {
-        if (value !== undefined) body[key] = value;
+      const supplied: Record<string, unknown> = {};
+      for (const field of DNS_CONFIG_FIELDS) {
+        const value = input[field];
+        if (value !== undefined) supplied[field] = value;
       }
-      if (Object.keys(body).length === 0) {
+      if (Object.keys(supplied).length === 0) {
         throw new Error(
           "No fields to update. Provide at least one of: nameservers, searchPaths, splitDNS, preferences.",
         );
       }
-      return apiPost(`/tailnet/${tailnetSegment()}/dns/configuration`, body);
+      const merge = input.merge === true;
+      const path = `/tailnet/${tailnetSegment()}/dns/configuration`;
+      let body: Record<string, unknown> = supplied;
+      if (merge) {
+        // The POST is a replace-all, so read first and overlay the supplied
+        // fields onto the current configuration. A failed read returns its
+        // envelope unchanged -- the same read-merge-PUT shape as
+        // tailscale_update_service -- rather than risk a partial write.
+        const current = await apiGet(path);
+        if (!current.ok) return current;
+        // Fail closed when the read is unusable. apiRequest returns ok:true with
+        // no `data` for an empty 2xx body, and a non-object (array, scalar) is
+        // equally unreadable; merging against {} would drop every omitted field
+        // and the POST is a replace-all, so that silence would wipe them.
+        // A real configuration always carries at least one of DNS_CONFIG_FIELDS.
+        const currentData = current.data;
+        if (!isRecord(currentData) || !DNS_CONFIG_FIELDS.some((field) => currentData[field] !== undefined)) {
+          return {
+            ok: false,
+            status: current.status,
+            error:
+              "could not read the current DNS configuration to merge against (empty or unexpected response), so no update was sent",
+          };
+        }
+        body = mergeDnsConfiguration(currentData, supplied);
+      }
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_set_dns_configuration", { merge, body });
+      }
+      return apiPost(path, body);
     },
   },
 ] as const;

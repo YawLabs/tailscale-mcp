@@ -155,6 +155,105 @@ describe("API client", () => {
     });
   });
 
+  describe("getAuthSummary", () => {
+    // Every case starts from a clean slate: the outer beforeEach sets
+    // TAILSCALE_API_KEY, so a summary test has to clear the credential vars it
+    // is about to be measured against (the outer afterEach restores the originals).
+    const blankCreds = () => {
+      delete process.env.TAILSCALE_API_KEY;
+      delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
+      delete process.env.TAILSCALE_OAUTH_CLIENT_SECRET;
+      delete process.env.TAILSCALE_OAUTH_SCOPES;
+      delete process.env.TAILSCALE_OAUTH_TAILNET;
+    };
+    beforeEach(blankCreds);
+
+    it("reports apiKey when TAILSCALE_API_KEY is set", () => {
+      process.env.TAILSCALE_API_KEY = "tskey-api-abc";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "apiKey" });
+    });
+
+    it("reports apiKey for the empty string too: presence wins over content", () => {
+      // getAuthConfig's rule is `TAILSCALE_API_KEY !== undefined`, so an empty
+      // value masks a perfectly good OAuth pair and fails on the first call.
+      // getAuthSummary never throws, so it must still name the mode that won.
+      process.env.TAILSCALE_API_KEY = "";
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "cid";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "csecret";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "apiKey" });
+    });
+
+    it("reports apiKey for a whitespace-only key, without reporting a problem", () => {
+      // Same precedence, and the summary does not validate: the "set but empty"
+      // error belongs to the first real request, not to status reporting.
+      process.env.TAILSCALE_API_KEY = "   ";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "apiKey" });
+    });
+
+    it("reports none when no credential is configured", () => {
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "none" });
+    });
+
+    it("reports none when the OAuth pair is whitespace-only", () => {
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "   ";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "\t\n";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "none" });
+    });
+
+    it("reports oauth with client id and secret", () => {
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "cid";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "csecret";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "oauth" });
+    });
+
+    it("reports oauth for a half-set pair, which the first request then rejects", () => {
+      // A partial pair is a configuration error, not "none": naming oauth is
+      // what tells the operator which credential path the server tried.
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "cid";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "oauth" });
+      delete process.env.TAILSCALE_OAUTH_CLIENT_ID;
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "csecret";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "oauth" });
+    });
+
+    it("includes oauthScopes only when TAILSCALE_OAUTH_SCOPES is set, normalized", () => {
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "cid";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "csecret";
+      // Same normalization getOAuthScopes applies to the token exchange: commas
+      // and runs of whitespace collapse to one space.
+      process.env.TAILSCALE_OAUTH_SCOPES = " devices:core:read,  dns:read ";
+      assert.deepEqual(apiModule.getAuthSummary(), {
+        mode: "oauth",
+        oauthScopes: "devices:core:read dns:read",
+      });
+      // Blank (or separators only) means unset, matching the token exchange.
+      for (const blank of ["   ", ",", " , , "]) {
+        process.env.TAILSCALE_OAUTH_SCOPES = blank;
+        const summary = apiModule.getAuthSummary();
+        assert.equal(summary.oauthScopes, undefined, `blank scopes ${JSON.stringify(blank)} must be omitted`);
+        assert.ok(!("oauthScopes" in summary), "the key itself must be absent, not undefined");
+      }
+    });
+
+    it("includes oauthTailnet only when TAILSCALE_OAUTH_TAILNET is set", () => {
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "cid";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "csecret";
+      process.env.TAILSCALE_OAUTH_TAILNET = " api-only-1 ";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "oauth", oauthTailnet: "api-only-1" });
+      process.env.TAILSCALE_OAUTH_TAILNET = "   ";
+      assert.ok(!("oauthTailnet" in apiModule.getAuthSummary()), "a blank tailnet is unset");
+    });
+
+    it("never carries OAuth fields under apiKey auth", () => {
+      // A leftover OAuth knob under an API key changes nothing about the
+      // credential in use, so it must not appear in the summary either.
+      process.env.TAILSCALE_API_KEY = "tskey-api-abc";
+      process.env.TAILSCALE_OAUTH_SCOPES = "dns:read";
+      process.env.TAILSCALE_OAUTH_TAILNET = "api-only-1";
+      assert.deepEqual(apiModule.getAuthSummary(), { mode: "apiKey" });
+    });
+  });
+
   describe("encPath", () => {
     it("percent-encodes the characters that would end or split a path segment", () => {
       assert.equal(apiModule.encPath("../keys/k-1"), "..%2Fkeys%2Fk-1");
@@ -396,6 +495,82 @@ describe("API client", () => {
       assert.equal(res.ok, false);
       assert.equal(res.status, 401);
       assert.match(res.error ?? "", /Authentication failed/);
+    });
+  });
+
+  describe("404 not-found hint", () => {
+    // Tailscale answers 404 both for a genuinely missing id AND for a resource
+    // the credential cannot see (wrong tailnet, or a narrow OAuth scope).
+    // annotateNotFound appends the tailnet the request was really addressed to
+    // so "not found" does not leave the caller guessing between the two.
+    it("names the credential's own tailnet when TAILSCALE_TAILNET is unset", async () => {
+      delete process.env.TAILSCALE_TAILNET;
+      globalThis.fetch = async () => mockFetchResponse(404, { message: "device not found" });
+      const res = await apiModule.apiGet("/device/abc123");
+      assert.equal(res.status, 404);
+      const error = res.error ?? "";
+      assert.ok(error.startsWith("device not found"), `the API's own message must lead: ${error}`);
+      assert.ok(
+        error.includes("(404 in the credential's own tailnet"),
+        `expected the own-tailnet wording, got: ${error}`,
+      );
+      assert.match(error, /check the id and TAILSCALE_TAILNET/);
+      assert.ok(error.endsWith("/device/abc123)"), `the hint must name the path, got: ${error}`);
+    });
+
+    it("names a configured TAILSCALE_TAILNET in the hint", async () => {
+      process.env.TAILSCALE_TAILNET = "acme.com";
+      globalThis.fetch = async () => mockFetchResponse(404, { message: "device not found" });
+      const res = await apiModule.apiGet("/device/abc123");
+      const error = res.error ?? "";
+      assert.ok(error.includes('(404 in tailnet "acme.com"'), `expected the named tailnet, got: ${error}`);
+      assert.ok(!/credential's own tailnet/.test(error), "a named tailnet is not the own-tailnet case");
+    });
+
+    it("follows the effective tailnet: TAILSCALE_OAUTH_TAILNET under OAuth wins over TAILSCALE_TAILNET", async () => {
+      // The request was scoped to the API-only tailnet the token was minted
+      // for, so a 404 is relative to THAT tailnet, not the display one.
+      delete process.env.TAILSCALE_API_KEY;
+      process.env.TAILSCALE_OAUTH_CLIENT_ID = "cid";
+      process.env.TAILSCALE_OAUTH_CLIENT_SECRET = "csecret";
+      process.env.TAILSCALE_OAUTH_TAILNET = "api-only-1";
+      process.env.TAILSCALE_TAILNET = "example.com";
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/oauth/token")) return mockFetchResponse(200, { access_token: "tk", expires_in: 3600 });
+        return mockFetchResponse(404, { message: "device not found" });
+      };
+      try {
+        const res = await apiModule.apiGet("/device/abc123");
+        assert.equal(res.status, 404);
+        assert.ok((res.error ?? "").includes('(404 in tailnet "api-only-1"'), res.error);
+      } finally {
+        delete process.env.TAILSCALE_OAUTH_TAILNET;
+      }
+    });
+
+    it("gives an empty-body 404 the 'HTTP 404' floor inside the hint", async () => {
+      // extractErrorMessage("") returns "", and the bare annotation would then
+      // be a hint with no status in it; `error || HTTP 404` keeps the code.
+      process.env.TAILSCALE_TAILNET = "-";
+      globalThis.fetch = async () => mockFetchResponse(404, "");
+      const res = await apiModule.apiGet("/device/abc123");
+      const error = res.error ?? "";
+      assert.ok(error.startsWith("HTTP 404 ("), `expected the HTTP 404 floor, got: ${error}`);
+      assert.ok(error.includes("404 in the credential's own tailnet"), error);
+    });
+
+    it("carries the same hint on the acceptRaw arm", async () => {
+      // The raw-body branch formats its own error; it must not drop the hint
+      // that the JSON path appends (ACL reads use acceptRaw).
+      process.env.TAILSCALE_TAILNET = "acme.com";
+      globalThis.fetch = async () => mockFetchResponse(404, { message: "acl policy not found" });
+      const res = await apiModule.apiGet("/tailnet/acme.com/acl", { acceptRaw: true });
+      assert.equal(res.status, 404);
+      const error = res.error ?? "";
+      assert.ok(error.startsWith("acl policy not found"), error);
+      assert.ok(error.includes('(404 in tailnet "acme.com"'), `acceptRaw dropped the hint: ${error}`);
+      assert.equal(res.rawBody, JSON.stringify({ message: "acl policy not found" }));
     });
   });
 
@@ -680,6 +855,55 @@ describe("API client", () => {
       process.env.TAILSCALE_API_KEY = "";
       globalThis.fetch = async () => mockFetchResponse(200, {});
       await assert.rejects(() => apiModule.apiGet("/test"), { message: /set but empty/ });
+    });
+
+    it("refuses an auth key (tskey-auth-...) pasted into TAILSCALE_API_KEY, naming both spellings", async () => {
+      // An auth key enrolls devices; it cannot call the admin API. Left
+      // unchecked it passed the non-empty test and 401'd on every call with an
+      // "expired or revoked" message that sent the operator to the wrong page.
+      process.env.TAILSCALE_API_KEY = "tskey-auth-k1234CNTRL-abcdef";
+      let fetches = 0;
+      globalThis.fetch = async () => {
+        fetches++;
+        return mockFetchResponse(200, {});
+      };
+      await assert.rejects(
+        () => apiModule.apiGet("/test"),
+        (err: Error) => {
+          assert.match(err.message, /auth key/i);
+          assert.match(err.message, /tskey-auth-\.\.\./, `must name the shape it found: ${err.message}`);
+          assert.match(err.message, /tskey-api-\.\.\./, `must name the shape to use instead: ${err.message}`);
+          return true;
+        },
+      );
+      assert.equal(fetches, 0, "the refusal must happen before any request is sent");
+    });
+
+    it("refuses a trimmed auth key too, so surrounding whitespace cannot smuggle it past", async () => {
+      // The trim runs before the prefix check -- a copy-pasted key with a
+      // trailing newline must be rejected on its trimmed form, not sent with
+      // the whitespace in the header.
+      process.env.TAILSCALE_API_KEY = "  tskey-auth-xyz\n";
+      globalThis.fetch = async () => mockFetchResponse(200, {});
+      await assert.rejects(() => apiModule.apiGet("/test"), { message: /auth key \(tskey-auth-\.\.\.\)/ });
+    });
+
+    it("accepts an API access token (tskey-api-...) and reaches fetch", async () => {
+      // The other side of the refusal: the check keys on the `tskey-auth-`
+      // prefix only, so an ordinary API token must go straight through to the
+      // request (and be sent as Basic auth with the token as the username).
+      process.env.TAILSCALE_API_KEY = "  tskey-api-abc  ";
+      let fetches = 0;
+      let capturedAuth: string | undefined;
+      globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetches++;
+        capturedAuth = new Headers(init?.headers).get("Authorization") ?? undefined;
+        return mockFetchResponse(200, {});
+      };
+      const res = await apiModule.apiGet("/test");
+      assert.equal(res.ok, true);
+      assert.equal(fetches, 1, "a tskey-api- token must reach fetch, not be refused");
+      assert.equal(capturedAuth, `Basic ${Buffer.from("tskey-api-abc:").toString("base64")}`);
     });
 
     it("should trim whitespace from OAuth client id and secret", async () => {
@@ -1357,6 +1581,14 @@ describe("API client", () => {
       assert.equal(res.status, 429);
       // 1 initial attempt + 3 retries = 4 total
       assert.equal(attempts, 4);
+      // The bare API body ("still rate limited") never says the client retried
+      // or how long it waited; the final wording has to.
+      assert.match(
+        res.error ?? "",
+        /\(rate limited: gave up after 4 attempts/,
+        `expected the exhausted-429 wording, got: ${res.error}`,
+      );
+      assert.match(res.error ?? "", /TAILSCALE_MAX_CONCURRENT/);
     });
 
     it("should not retry a 500 (not a gateway condition)", async () => {
@@ -1386,6 +1618,10 @@ describe("API client", () => {
       assert.equal(res.ok, false);
       assert.equal(res.status, 429);
       assert.equal(attempts, 1, "POST must not be retried on 429");
+      // Singular "attempt": the count is the real number of requests sent, so
+      // "1 attempts" would be the tell that the plural was hard-coded.
+      assert.match(res.error ?? "", /gave up after 1 attempt --/, `expected the singular wording, got: ${res.error}`);
+      assert.ok(!/1 attempts/.test(res.error ?? ""), res.error);
     });
 
     it("should NOT retry 429 on PATCH (non-idempotent)", async () => {
@@ -1439,6 +1675,17 @@ describe("API client", () => {
         assert.equal(res.ok, false);
         assert.equal(res.status, 429);
         assert.equal(attempts, 1, "should not retry once budget is exhausted");
+        // Measured behavior: this budget bail `break`s out of the retry loop
+        // with the 429 Response in hand, so it lands on the SAME final 429
+        // branch as an exhausted retry chain -- the error carries "gave up
+        // after 1 attempt", not a budget-exhaustion sentence. Pinned as-is
+        // rather than as the bail path might be assumed to read.
+        assert.match(
+          res.error ?? "",
+          /\(rate limited: gave up after 1 attempt --/,
+          `expected the singular exhausted-429 wording, got: ${res.error}`,
+        );
+        assert.ok(!/exhausted before/.test(res.error ?? ""), `not a budget-sentence path: ${res.error}`);
       } finally {
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;
       }
@@ -2014,7 +2261,10 @@ describe("API client", () => {
       try {
         const res = await apiModule.apiGet("/device/abc123");
         assert.equal(res.status, 404);
-        assert.equal(res.error, "device not found", "a GET's 404 is final, so there is nothing to warn about");
+        // The API's own message leads; the 404 tailnet/id hint may follow, but
+        // no delete-ambiguity note ("may already have succeeded") may appear.
+        assert.ok(res.error?.startsWith("device not found"), res.error);
+        assert.ok(!/may already have succeeded/.test(res.error ?? ""), res.error);
       } finally {
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
@@ -2029,7 +2279,8 @@ describe("API client", () => {
       const res = await apiModule.apiDelete("/device/abc123");
       assert.equal(res.status, 404);
       assert.equal(attempts, 1);
-      assert.equal(res.error, "device not found", "nothing was retried, so there is no ambiguity to warn about");
+      assert.ok(res.error?.startsWith("device not found"), res.error);
+      assert.ok(!/may already have succeeded/.test(res.error ?? ""), res.error);
     });
 
     it("should not annotate a GET that 404s after a gateway 5xx", async () => {
@@ -2046,7 +2297,8 @@ describe("API client", () => {
         const res = await apiModule.apiGet("/device/abc123");
         assert.equal(res.status, 404);
         assert.equal(attempts, 2);
-        assert.equal(res.error, "device not found");
+        assert.ok(res.error?.startsWith("device not found"), res.error);
+        assert.ok(!/may already have succeeded/.test(res.error ?? ""), res.error);
       } finally {
         delete process.env.TAILSCALE_RETRY_BASE_DELAY_MS;
       }
@@ -2332,6 +2584,11 @@ describe("API client", () => {
         // clause only -- the "before retry" wording is what distinguishes this
         // guard from the top-of-loop "before next attempt could begin" bail.
         assert.match(res.error ?? "", /exhausted before retry/);
+        // The 429-only wording must not leak onto this path: the bail returns
+        // its own envelope with no Response to word an attempt count from, and
+        // "gave up after N attempts" would be a lie about a call that never
+        // got a status back.
+        assert.ok(!/gave up after/.test(res.error ?? ""), `transport bail must not carry 429 wording: ${res.error}`);
         assert.ok(elapsed < 1500, `expected the bail to skip the ~3000ms backoff sleep, took ${elapsed}ms`);
       } finally {
         delete process.env.TAILSCALE_REQUEST_BUDGET_MS;

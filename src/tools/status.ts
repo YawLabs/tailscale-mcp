@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type ApiResponse, apiGet, getTailnet, tailnetSegment } from "../api.js";
+import { type ApiResponse, apiGet, getAuthSummary, getTailnet, tailnetSegment } from "../api.js";
 
 /**
  * Build the data-shape returned by both the `tailscale_status` tool and the
@@ -63,7 +63,7 @@ export const statusTools = [
   {
     name: "tailscale_status",
     description:
-      "Check that the Tailscale API connection is working. Returns the configured tailnet identifier (TAILSCALE_TAILNET, or '-' when unset, meaning the credentials' own tailnet), device count, and confirms authentication is valid. Use this to verify setup.",
+      "Check that the Tailscale API connection is working. Returns the configured tailnet identifier (TAILSCALE_TAILNET, or '-' when unset, meaning the credentials' own tailnet), device count, the credential mode in use (API key or OAuth, plus any OAuth scopes/API-only tailnet requested), and confirms authentication is valid. Most 403s are a missing OAuth scope, so compare the reported auth mode against the scopes your tailnet areas need. Use this to verify setup.",
     annotations: {
       title: "Check API status",
       readOnlyHint: true,
@@ -97,6 +97,7 @@ export const statusTools = [
       const data = composeTailnetStatusData(devicesRes, settingsRes, {
         connected: devicesRes.ok && settingsRes.ok,
         tailnet: getTailnet(),
+        auth: getAuthSummary(),
       });
 
       return { ok: true, status: 200, data };

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { apiGet, apiPost, encPath, tailnetSegment } from "../api.js";
+import { dryRunResponse } from "../dry-run.js";
 
 // Every tailnet user role, in the order the tools have always listed them.
 export const USER_ROLES = [
@@ -89,7 +90,7 @@ export const userTools = [
   {
     name: "tailscale_suspend_user",
     description:
-      "Suspend a user, immediately revoking their access to the tailnet. Their devices will be disconnected. Can be reversed with the restore-user tool.",
+      "Suspend a user, immediately revoking their access to the tailnet. Their devices will be disconnected. Can be reversed with the restore-user tool. Pass dryRun: true to preview without suspending.",
     annotations: {
       title: "Suspend user",
       readOnlyHint: false,
@@ -102,9 +103,16 @@ export const userTools = [
       // to "%20" and suspend returns a 404 that reads like the user is already
       // gone when it is not (rationale: tailnets.ts delete_tailnet).
       userId: z.string().trim().min(1).describe("The user ID to suspend"),
+      dryRun: z.boolean().optional().describe("Report what would be sent without suspending the user. Default false."),
     }),
-    handler: async (input: { userId: string }) => {
-      return apiPost(`/users/${encPath(input.userId)}/suspend`);
+    handler: async (input: { userId: string; dryRun?: boolean }) => {
+      // encPath runs before the dry-run branch so a dry run refuses the same
+      // unusable ids the real POST would.
+      const id = encPath(input.userId);
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_suspend_user", { userId: input.userId, action: "suspend" });
+      }
+      return apiPost(`/users/${id}/suspend`);
     },
   },
   {
@@ -146,7 +154,7 @@ export const userTools = [
   {
     name: "tailscale_delete_user",
     description:
-      "Delete a user from the tailnet. This is irreversible -- the user and all their devices will be removed.",
+      "Delete a user from the tailnet. This is irreversible -- the user and all their devices will be removed. Pass dryRun: true to preview without deleting.",
     annotations: {
       title: "Delete user",
       readOnlyHint: false,
@@ -159,9 +167,16 @@ export const userTools = [
       // to "%20" and this irreversible delete returns a 404 that reads like the
       // user is already gone (rationale: tailnets.ts delete_tailnet).
       userId: z.string().trim().min(1).describe("The user ID to delete"),
+      dryRun: z.boolean().optional().describe("Report what would be sent without deleting the user. Default false."),
     }),
-    handler: async (input: { userId: string }) => {
-      return apiPost(`/users/${encPath(input.userId)}/delete`);
+    handler: async (input: { userId: string; dryRun?: boolean }) => {
+      // encPath runs before the dry-run branch so a dry run refuses the same
+      // unusable ids the real POST would.
+      const id = encPath(input.userId);
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_delete_user", { userId: input.userId, action: "delete" });
+      }
+      return apiPost(`/users/${id}/delete`);
     },
   },
 ] as const;

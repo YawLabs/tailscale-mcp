@@ -8,9 +8,11 @@ import {
   apiPost,
   DEVICE_ID_HINT,
   encPath,
+  getTailnet,
   tailnetSegment,
   validateTags,
 } from "../api.js";
+import { dryRunResponse } from "../dry-run.js";
 import { assertRFC3339 } from "./audit.js";
 
 // Upper bound on the device count in a bulk write. Each entry fans out to its
@@ -59,6 +61,107 @@ const DEVICE_FIELDS_DESC =
 const DEVICE_LAST_SEEN_NOTE =
   " 'lastSeen' is omitted while a device is connected (connectedToControl: true) and for devices that have never been online -- on a connected device a missing lastSeen means online now, not never seen.";
 
+// One device row from GET /tailnet/{t}/devices. Only the fields the read-side
+// filters and projection touch are typed; the index signature keeps every other
+// API field on the row so an unprojected device is passed through untouched.
+type DeviceRecord = {
+  name?: string;
+  hostname?: string;
+  addresses?: string[];
+  os?: string;
+  tags?: string[];
+  authorized?: boolean;
+  connectedToControl?: boolean;
+  lastSeen?: string;
+  expires?: string;
+  keyExpiryDisabled?: boolean;
+  [key: string]: unknown;
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const FIND_DEVICES_DEFAULT_LIMIT = 100;
+const FIND_DEVICES_MAX_LIMIT = 500;
+
+// A device row is expected to be a JSON object. The API can return a null or
+// primitive entry in a malformed response; every client-side helper below
+// guards on this rather than throwing a TypeError out of a read-only tool.
+function isRecord(value: unknown): value is DeviceRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Shared client-side query predicate for list_devices and find_devices:
+// case-insensitive substring against name, hostname, or any address. Every
+// haystack is lower-cased per call rather than precomputed because the device
+// list is fetched fresh per call and only one query runs against it. A
+// non-object row never matches.
+function deviceMatchesQuery(device: unknown, query: string): boolean {
+  if (!isRecord(device)) return false;
+  const needle = query.toLowerCase();
+  const addresses = Array.isArray(device.addresses) ? device.addresses : [];
+  const haystacks: unknown[] = [device.name, device.hostname, ...addresses];
+  return haystacks.some((value) => typeof value === "string" && value.toLowerCase().includes(needle));
+}
+
+// Project a device to the named fields. A requested field the device does not
+// carry is omitted rather than emitted as null (the API already omits absent
+// optional fields); a select of [] is treated as "no projection". A non-object
+// row is returned untouched rather than throwing.
+function projectDevice<T>(device: T, select: readonly string[] | undefined): T {
+  if (!select || select.length === 0) return device;
+  if (!isRecord(device)) return device;
+  const slim: DeviceRecord = {};
+  for (const field of select) {
+    if (Object.hasOwn(device, field) && device[field] !== undefined) slim[field] = device[field];
+  }
+  return slim as T;
+}
+
+// Which requested select fields no matched row carries. Reported back to the
+// caller so a typo'd field name does not silently vanish from every row.
+function unmatchedSelectFields(rows: readonly unknown[], select: readonly string[] | undefined): string[] {
+  if (!select || select.length === 0) return [];
+  return [...new Set(select)].filter(
+    (field) => !rows.some((row) => isRecord(row) && Object.hasOwn(row, field) && row[field] !== undefined),
+  );
+}
+
+// Stale boundary: a device is stale when now - lastSeen >= staleDays days
+// (inclusive). Two deliberate choices around the missing-lastSeen trap
+// (DEVICE_LAST_SEEN_NOTE):
+//   - connectedToControl === true: online right now, NEVER stale, even though
+//     lastSeen is absent.
+//   - neither connected nor lastSeen: per the note this means the device has
+//     never been online, so it has not been seen for at least N days and DOES
+//     count as stale (a newly enrolled device that has not connected yet also
+//     matches). An unparseable lastSeen is not treated as stale -- a malformed
+//     timestamp is not evidence of absence.
+function deviceIsStale(device: DeviceRecord, staleDays: number, now: number): boolean {
+  if (device.connectedToControl === true) return false;
+  const lastSeen = device.lastSeen;
+  if (lastSeen === undefined || lastSeen === null) return true;
+  // An empty or whitespace-only string is the API's other way of saying "no
+  // timestamp"; it is never-seen, not an unparseable timestamp.
+  const text = typeof lastSeen === "string" ? lastSeen : String(lastSeen);
+  if (text.trim() === "") return true;
+  const seen = Date.parse(text);
+  if (Number.isNaN(seen)) return false;
+  return now - seen >= staleDays * DAY_MS;
+}
+
+// Expiry boundary: matches when the device has an `expires` timestamp and
+// expires - now <= expiringWithinDays days (inclusive), with
+// keyExpiryDisabled === true excluded (a disabled key never expires). An
+// already-overdue expiry (expires in the past) is also <= N days and IS
+// included -- those are the most urgent rows. A device with no `expires` or an
+// unparseable one cannot be shown to expire in the window, so it does not match.
+function deviceExpiresWithin(device: DeviceRecord, expiringWithinDays: number, now: number): boolean {
+  if (device.keyExpiryDisabled === true) return false;
+  if (typeof device.expires !== "string") return false;
+  const expires = Date.parse(device.expires);
+  if (Number.isNaN(expires)) return false;
+  return expires - now <= expiringWithinDays * DAY_MS;
+}
+
 // Every deviceId / attributeKey below is `.trim().min(1)`, not a bare string:
 // both become URL path segments, and a whitespace-only value would encode to
 // "%20" and address a device named " " (a 404 that reads like "already gone"
@@ -93,8 +196,25 @@ export const deviceTools = [
         .describe(
           "Server-side filters on top-level device properties, exact match only (e.g. { isEphemeral: 'true', os: 'linux' }). All filters are ANDed. Pass an array to repeat a key: { tags: ['tag:prod', 'tag:subnetrouter'] } sends tags=..&tags=.. and matches devices whose tags contain BOTH. Properties that are complex objects (e.g. clientConnectivity) cannot be filtered; repeating a key on a non-list property is undocumented upstream.",
         ),
+      query: z
+        .string()
+        .optional()
+        .describe(
+          "Client-side filter: case-insensitive substring matched against each device's name, hostname, or any entry in addresses. Applied after the GET; combined with filters by AND. Requires the response to carry devices.",
+        ),
+      select: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          "Client-side projection: return only these device fields on each row (e.g. ['id', 'nodeId', 'name', 'os']). Omit for the full device objects. Any requested field that no returned row carries is listed in `unmatchedSelectFields` (omitted when every field matched).",
+        ),
     }),
-    handler: async (input: { fields?: string; filters?: Record<string, string | string[]> }) => {
+    handler: async (input: {
+      fields?: string;
+      filters?: Record<string, string | string[]>;
+      query?: string;
+      select?: string[];
+    }) => {
       const params = new URLSearchParams();
       if (input.fields) params.set("fields", input.fields);
       if (input.filters) {
@@ -117,7 +237,143 @@ export const deviceTools = [
         }
       }
       const qs = params.toString();
-      return apiGet(`/tailnet/${tailnetSegment()}/devices${qs ? `?${qs}` : ""}`);
+      const res = await apiGet<{ devices?: DeviceRecord[] } & Record<string, unknown>>(
+        `/tailnet/${tailnetSegment()}/devices${qs ? `?${qs}` : ""}`,
+      );
+      // Byte-identical pass-through when neither client-side option is set:
+      // the envelope (and any rawBody/data the server sent) goes back untouched.
+      if (input.query === undefined && input.select === undefined) return res;
+      if (!res.ok || !res.data || !Array.isArray(res.data.devices)) return res;
+      const query = input.query;
+      let devices = res.data.devices;
+      if (query !== undefined) devices = devices.filter((d) => deviceMatchesQuery(d, query));
+      const unmatched = unmatchedSelectFields(devices, input.select);
+      devices = devices.map((d) => projectDevice(d, input.select));
+      return {
+        ...res,
+        data: { ...res.data, devices, ...(unmatched.length > 0 ? { unmatchedSelectFields: unmatched } : {}) },
+      };
+    },
+  },
+  {
+    name: "tailscale_find_devices",
+    description: `Find devices in your tailnet using client-side predicates the API cannot express (substring search, OS, tag, authorization, staleness, key expiry, key-expiry-disabled), read from a single GET with fields=all so routes and expiry fields are present. All given filters are ANDed; results are capped at \`limit\` (default ${FIND_DEVICES_DEFAULT_LIMIT}, max ${FIND_DEVICES_MAX_LIMIT}) with \`matched\`, \`returned\` and \`truncated\` reported, and \`select\` projects each row to a slim field list.${DEVICE_LAST_SEEN_NOTE} For staleDays that means a connected device (connectedToControl: true) is online now and never stale; a device with neither connectedToControl nor lastSeen is treated as never-seen and counts as stale. expiringWithinDays matches devices whose key expires within N days inclusive (already-overdue expiries included), skipping keyExpiryDisabled devices.`,
+    annotations: {
+      title: "Find devices",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({
+      query: z
+        .string()
+        .optional()
+        .describe("Case-insensitive substring matched against name, hostname, or any address in addresses."),
+      os: z.string().optional().describe("Exact OS match, case-insensitive (e.g. 'linux', 'macOS')."),
+      tag: z.string().optional().describe("Match devices carrying this tag in tags (e.g. 'tag:server'). Exact match."),
+      authorized: z.boolean().optional().describe("Match devices by their authorized flag."),
+      staleDays: z
+        .number()
+        .positive()
+        .optional()
+        .describe(
+          "Match devices not seen for at least this many days (>= N days since lastSeen). Devices connected to control (connectedToControl: true) are online now and never stale; devices with neither connectedToControl nor lastSeen are treated as never seen and match.",
+        ),
+      expiringWithinDays: z
+        .number()
+        .positive()
+        .optional()
+        .describe(
+          "Match devices whose key expires within this many days (expires - now <= N days, inclusive; already-overdue expiries count). Devices with keyExpiryDisabled: true or no expires field are excluded.",
+        ),
+      keyExpiryDisabled: z.boolean().optional().describe("Match devices by their keyExpiryDisabled flag."),
+      select: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          "Project each returned device to these fields (e.g. ['id', 'nodeId', 'name', 'os']). Omit for full records. Any requested field that no matched device carries is listed in `unmatchedSelectFields` (omitted when every field matched).",
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(FIND_DEVICES_MAX_LIMIT)
+        .optional()
+        .describe(
+          `Maximum devices to return (default ${FIND_DEVICES_DEFAULT_LIMIT}, max ${FIND_DEVICES_MAX_LIMIT}). The total matched count is always reported.`,
+        ),
+    }),
+    handler: async (input: {
+      query?: string;
+      os?: string;
+      tag?: string;
+      authorized?: boolean;
+      staleDays?: number;
+      expiringWithinDays?: number;
+      keyExpiryDisabled?: boolean;
+      select?: string[];
+      limit?: number;
+    }) => {
+      // fields=all so route/expiry/posture columns are present; a default-set
+      // GET omits fields the filters above inspect.
+      const res = await apiGet<{ devices?: DeviceRecord[] }>(`/tailnet/${tailnetSegment()}/devices?fields=all`);
+      if (!res.ok) return res;
+      // A 2xx without a devices array is not an empty tailnet -- return the
+      // envelope unchanged, as list_devices does, rather than reporting zero
+      // devices.
+      if (!res.data || !Array.isArray(res.data.devices)) return res;
+      const all = res.data.devices;
+      const now = Date.now();
+      const isSet = <T>(v: T | undefined): v is T => v !== undefined;
+      const matched = all.filter((device) => {
+        if (isSet(input.query) && !deviceMatchesQuery(device, input.query)) return false;
+        // A non-object row cannot satisfy any predicate -- skip it rather than
+        // let the field reads below throw.
+        if (!isRecord(device)) return false;
+        if (isSet(input.os)) {
+          if (typeof device.os !== "string" || device.os.toLowerCase() !== input.os.toLowerCase()) return false;
+        }
+        if (isSet(input.tag)) {
+          const tags = Array.isArray(device.tags) ? device.tags : [];
+          if (!tags.includes(input.tag)) return false;
+        }
+        if (isSet(input.authorized) && device.authorized !== input.authorized) return false;
+        if (isSet(input.staleDays) && !deviceIsStale(device, input.staleDays, now)) return false;
+        if (isSet(input.expiringWithinDays) && !deviceExpiresWithin(device, input.expiringWithinDays, now))
+          return false;
+        if (isSet(input.keyExpiryDisabled) && device.keyExpiryDisabled !== input.keyExpiryDisabled) return false;
+        return true;
+      });
+      const limit = input.limit ?? FIND_DEVICES_DEFAULT_LIMIT;
+      const returned = Math.min(matched.length, limit);
+      const page = matched.slice(0, returned);
+      const unmatched = unmatchedSelectFields(page, input.select);
+      const devices = page.map((d) => projectDevice(d, input.select));
+      // Echo the applied filters only -- an undefined filter is omitted rather
+      // than shown as null, so the caller sees exactly what narrowed the list.
+      const filters: Record<string, unknown> = {};
+      if (isSet(input.query)) filters.query = input.query;
+      if (isSet(input.os)) filters.os = input.os;
+      if (isSet(input.tag)) filters.tag = input.tag;
+      if (isSet(input.authorized)) filters.authorized = input.authorized;
+      if (isSet(input.staleDays)) filters.staleDays = input.staleDays;
+      if (isSet(input.expiringWithinDays)) filters.expiringWithinDays = input.expiringWithinDays;
+      if (isSet(input.keyExpiryDisabled)) filters.keyExpiryDisabled = input.keyExpiryDisabled;
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          tailnet: getTailnet(),
+          totalDevices: all.length,
+          matched: matched.length,
+          returned,
+          truncated: matched.length > returned,
+          filters,
+          devices,
+          ...(unmatched.length > 0 ? { unmatchedSelectFields: unmatched } : {}),
+        },
+      };
     },
   },
   {
@@ -169,7 +425,7 @@ export const deviceTools = [
   {
     name: "tailscale_deauthorize_device",
     description:
-      "Deauthorize a device, immediately removing its access to the tailnet. The device will need to be re-authorized to reconnect.",
+      "Deauthorize a device, immediately removing its access to the tailnet. The device will need to be re-authorized to reconnect. Pass dryRun: true to preview without changing anything.",
     annotations: {
       title: "Deauthorize device",
       readOnlyHint: false,
@@ -179,15 +435,25 @@ export const deviceTools = [
     },
     inputSchema: z.object({
       deviceId: z.string().trim().min(1).describe(`The device ID to deauthorize. ${DEVICE_ID_HINT}`),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe("Report what would be sent without deauthorizing the device. Default false."),
     }),
-    handler: async (input: { deviceId: string }) => {
-      return apiPost(`/device/${encPath(input.deviceId)}/authorized`, { authorized: false });
+    handler: async (input: { deviceId: string; dryRun?: boolean }) => {
+      // encPath runs before the dry-run branch so a dry run refuses the same
+      // unusable ids the real POST would.
+      const id = encPath(input.deviceId);
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_deauthorize_device", { deviceId: input.deviceId, action: "deauthorize" });
+      }
+      return apiPost(`/device/${id}/authorized`, { authorized: false });
     },
   },
   {
     name: "tailscale_delete_device",
     description:
-      "Permanently remove a device from the tailnet. This is irreversible -- the device must re-authenticate to rejoin.",
+      "Permanently remove a device from the tailnet. This is irreversible -- the device must re-authenticate to rejoin. Pass dryRun: true to preview without deleting.",
     annotations: {
       title: "Delete device",
       readOnlyHint: false,
@@ -200,9 +466,14 @@ export const deviceTools = [
       // to "%20" and this irreversible delete returns a 404 that reads like the
       // device is already gone (rationale: tailnets.ts delete_tailnet).
       deviceId: z.string().trim().min(1).describe(`The device ID to delete. ${DEVICE_ID_HINT}`),
+      dryRun: z.boolean().optional().describe("Report what would be sent without deleting the device. Default false."),
     }),
-    handler: async (input: { deviceId: string }) => {
-      return apiDelete(`/device/${encPath(input.deviceId)}`);
+    handler: async (input: { deviceId: string; dryRun?: boolean }) => {
+      const id = encPath(input.deviceId);
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_delete_device", { deviceId: input.deviceId, action: "delete" });
+      }
+      return apiDelete(`/device/${id}`);
     },
   },
   {
@@ -264,7 +535,7 @@ export const deviceTools = [
   {
     name: "tailscale_set_device_routes",
     description:
-      "Set the enabled subnet routes for a device. Replaces all currently enabled routes -- pass the full list of routes you want enabled.",
+      "Set the enabled subnet routes for a device. Two modes. Replace-all: pass `routes` as the full list of routes to enable. Incremental: pass `add` and/or `remove` instead (never together with `routes`) -- the current enabled routes are read from GET /device/{id}/routes, the adds are applied then the removes, and the resulting full list is POSTed back. Cannot combine `routes` with `add`/`remove`.",
     annotations: {
       title: "Set device routes",
       readOnlyHint: false,
@@ -278,12 +549,59 @@ export const deviceTools = [
       deviceId: z.string().trim().min(1).describe(`The device ID. ${DEVICE_ID_HINT}`),
       routes: z
         .array(z.string().refine(isCidr, { message: "must be a CIDR (e.g. '10.0.0.0/24' or 'fd7a:115c::/48')" }))
+        .optional()
         .describe(
-          "Full list of CIDR routes to enable (e.g. ['10.0.0.0/24', '192.168.1.0/24']). Replaces existing enabled routes.",
+          "Full list of CIDR routes to enable (e.g. ['10.0.0.0/24', '192.168.1.0/24']). Replaces existing enabled routes. Cannot be combined with add/remove.",
+        ),
+      add: z
+        .array(z.string().refine(isCidr, { message: "must be a CIDR (e.g. '10.0.0.0/24' or 'fd7a:115c::/48')" }))
+        .optional()
+        .describe(
+          "CIDR routes to ADD to the device's currently enabled routes, read first via GET /device/{id}/routes. Applied before remove. Cannot be combined with routes.",
+        ),
+      remove: z
+        .array(z.string().refine(isCidr, { message: "must be a CIDR (e.g. '10.0.0.0/24' or 'fd7a:115c::/48')" }))
+        .optional()
+        .describe(
+          "CIDR routes to REMOVE from the device's currently enabled routes, read first via GET /device/{id}/routes. Applied after add. Cannot be combined with routes.",
         ),
     }),
-    handler: async (input: { deviceId: string; routes: string[] }) => {
-      return apiPost(`/device/${encPath(input.deviceId)}/routes`, { routes: input.routes });
+    handler: async (input: { deviceId: string; routes?: string[]; add?: string[]; remove?: string[] }) => {
+      const hasAddRemove = input.add !== undefined || input.remove !== undefined;
+      if (input.routes !== undefined && hasAddRemove) {
+        throw new Error(
+          "Cannot combine 'routes' (replace-all) with 'add'/'remove'. Pass either the full 'routes' list, or 'add' and/or 'remove' to modify the current routes.",
+        );
+      }
+      if (input.routes === undefined && !hasAddRemove) {
+        throw new Error("Provide either 'routes' (full replacement) or 'add'/'remove' (incremental).");
+      }
+      // Replace-all path: unchanged from before add/remove existed.
+      if (input.routes !== undefined) {
+        return apiPost(`/device/${encPath(input.deviceId)}/routes`, { routes: input.routes });
+      }
+      const id = encPath(input.deviceId);
+      const current = await apiGet<{ enabledRoutes?: string[] }>(`/device/${id}/routes`);
+      if (!current.ok) return current;
+      // Fail closed: without a readable enabledRoutes array there is no safe
+      // baseline to merge against, and posting the adds alone would wipe every
+      // route the device currently has enabled. A genuinely empty list is `[]`.
+      if (!current.data || !Array.isArray(current.data.enabledRoutes)) {
+        return {
+          ok: false,
+          status: current.status,
+          error:
+            "could not read the device's enabled routes to merge against (response had no enabledRoutes array), so no update was sent",
+        };
+      }
+      const enabled = current.data.enabledRoutes;
+      // Adds first, then removes, then dedupe -- so a CIDR present in both add
+      // and remove ends up removed, which is the only order that lets a caller
+      // "replace" a route in a single call.
+      const next = new Set<string>(enabled);
+      for (const cidr of input.add ?? []) next.add(cidr);
+      for (const cidr of input.remove ?? []) next.delete(cidr);
+      return apiPost(`/device/${id}/routes`, { routes: [...next] });
     },
   },
   {
@@ -387,7 +705,8 @@ export const deviceTools = [
   },
   {
     name: "tailscale_set_device_tags",
-    description: "Set ACL tags on a device. Replaces all existing tags -- pass the full list of tags you want applied.",
+    description:
+      "Set ACL tags on a device. Two modes. Replace-all: pass `tags` as the full list of tags to apply. Incremental: pass `add` and/or `remove` instead (never together with `tags`) -- the current tags are read from GET /device/{id} (the default field set includes tags), the adds are applied then the removes, and the resulting full list is POSTed back. Cannot combine `tags` with `add`/`remove`.",
     annotations: {
       title: "Set device tags",
       readOnlyHint: false,
@@ -401,11 +720,66 @@ export const deviceTools = [
       deviceId: z.string().trim().min(1).describe(`The device ID. ${DEVICE_ID_HINT}`),
       tags: z
         .array(z.string())
-        .describe("Full list of ACL tags (e.g. ['tag:server', 'tag:production']). Replaces all existing tags."),
+        .optional()
+        .describe(
+          "Full list of ACL tags (e.g. ['tag:server', 'tag:production']). Replaces all existing tags. Each must start with 'tag:'. Cannot be combined with add/remove.",
+        ),
+      add: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "ACL tags to ADD to the device's current tags, read first via GET /device/{id}. Applied before remove. Each must start with 'tag:'. Cannot be combined with tags.",
+        ),
+      remove: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "ACL tags to REMOVE from the device's current tags, read first via GET /device/{id}. Applied after add. Each must start with 'tag:'. Cannot be combined with tags.",
+        ),
     }),
-    handler: async (input: { deviceId: string; tags: string[] }) => {
-      validateTags(input.tags);
-      return apiPost(`/device/${encPath(input.deviceId)}/tags`, { tags: input.tags });
+    handler: async (input: { deviceId: string; tags?: string[]; add?: string[]; remove?: string[] }) => {
+      const hasAddRemove = input.add !== undefined || input.remove !== undefined;
+      if (input.tags !== undefined && hasAddRemove) {
+        throw new Error(
+          "Cannot combine 'tags' (replace-all) with 'add'/'remove'. Pass either the full 'tags' list, or 'add' and/or 'remove' to modify the current tags.",
+        );
+      }
+      if (input.tags === undefined && !hasAddRemove) {
+        throw new Error("Provide either 'tags' (full replacement) or 'add'/'remove' (incremental).");
+      }
+      // Validate incremental tags by the same rule the replace-all path uses
+      // before touching the wire, so a bad tag fails locally either way.
+      if (hasAddRemove) {
+        validateTags(input.add);
+        validateTags(input.remove);
+      }
+      if (input.tags !== undefined) {
+        validateTags(input.tags);
+        return apiPost(`/device/${encPath(input.deviceId)}/tags`, { tags: input.tags });
+      }
+      const id = encPath(input.deviceId);
+      const current = await apiGet<{ tags?: string[] | null }>(`/device/${id}`);
+      if (!current.ok) return current;
+      // The API expresses an untagged device either as `tags: []` or as
+      // `tags: null`. A body with no readable tags field at all is not an
+      // untagged device -- fail closed rather than POST a list that would strip
+      // the tags the device actually has.
+      const rawTags = current.data?.tags;
+      if (rawTags !== null && !Array.isArray(rawTags)) {
+        return {
+          ok: false,
+          status: current.status,
+          error:
+            "could not read the device's tags to merge against (response had no tags array), so no update was sent",
+        };
+      }
+      const existing = rawTags ?? [];
+      // Adds first, then removes, then dedupe -- same order as routes, so a tag
+      // in both add and remove ends up removed.
+      const next = new Set<string>(existing);
+      for (const tag of input.add ?? []) next.add(tag);
+      for (const tag of input.remove ?? []) next.delete(tag);
+      return apiPost(`/device/${id}/tags`, { tags: [...next] });
     },
   },
   {
@@ -450,7 +824,7 @@ export const deviceTools = [
   {
     name: "tailscale_set_devices_authorized",
     description:
-      "Authorize or deauthorize multiple devices in one call. Each device's POST runs in parallel; per-device errors are returned alongside the successes so a partial failure doesn't lose the work that succeeded. On partial failure the call still returns success (ok) with data: { authorized, succeeded, failed } -- inspect data.failed for the per-device errors. Status 0 there means no HTTP response: with local: true the id was rejected locally and nothing was sent; without it the request got no response (network error, timeout, request budget exhausted) and the change may or may not have applied -- read the device back before retrying. If EVERY device fails the call returns an error whose status is 400 when every id was rejected locally, else the first real HTTP status among the failures, else 0 when no request got a response. POSTs are never retried, so on a large batch a rate-limited device lands in data.failed with status 429: re-call with just those ids, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight. Common use: authorize a batch of newly-enrolled CI hosts, or deauthorize a group of devices flagged by a security review.",
+      "Authorize or deauthorize multiple devices in one call. Each device's POST runs in parallel; per-device errors are returned alongside the successes so a partial failure doesn't lose the work that succeeded. On partial failure the call still returns success (ok) with data: { authorized, succeeded, failed } -- inspect data.failed for the per-device errors. Status 0 there means no HTTP response: with local: true the id was rejected locally and nothing was sent; without it the request got no response (network error, timeout, request budget exhausted) and the change may or may not have applied -- read the device back before retrying. If EVERY device fails the call returns an error whose status is 400 when every id was rejected locally, else the first real HTTP status among the failures, else 0 when no request got a response. POSTs are never retried, so on a large batch a rate-limited device lands in data.failed with status 429: re-call with just those ids, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight. Pass dryRun: true to report the deduplicated ids and the fan-out that would run without sending any POST. Common use: authorize a batch of newly-enrolled CI hosts, or deauthorize a group of devices flagged by a security review.",
     annotations: {
       title: "Set devices authorized (bulk)",
       readOnlyHint: false,
@@ -469,9 +843,36 @@ export const deviceTools = [
           `Device IDs to update (nodeIds preferred; legacy numeric ids also work; at most ${MAX_BATCH_DEVICES} per call)`,
         ),
       authorized: z.boolean().describe("true to authorize, false to deauthorize"),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe("Report what would be sent without authorizing or deauthorizing anything. Default false."),
     }),
-    handler: async (input: { deviceIds: string[]; authorized: boolean }) => {
+    handler: async (input: { deviceIds: string[]; authorized: boolean; dryRun?: boolean }) => {
       const unique = [...new Set(input.deviceIds)];
+      if (input.dryRun === true) {
+        // encPath is resolved per id BEFORE the dry-run report, exactly as the
+        // real path resolves it per id, so a dry run names the ids that would
+        // be refused locally (status 0, local: true) and counts only the ids
+        // that would actually be POSTed. Never touches the wire.
+        const planned: string[] = [];
+        const wouldFailLocally: Array<{ deviceId: string; error: string }> = [];
+        for (const deviceId of unique) {
+          try {
+            encPath(deviceId);
+            planned.push(deviceId);
+          } catch (err) {
+            wouldFailLocally.push({ deviceId, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        return dryRunResponse("tailscale_set_devices_authorized", {
+          authorized: input.authorized,
+          deviceIds: unique,
+          count: unique.length,
+          wouldSend: `${planned.length} POST /device/<id>/authorized`,
+          ...(wouldFailLocally.length > 0 ? { wouldFailLocally } : {}),
+        });
+      }
       // Fan-out is bounded only by the schema's MAX_BATCH_DEVICES (and by
       // TAILSCALE_MAX_CONCURRENT for the in-flight count), unlike the
       // serialized loop in acl.ts's tailscale_diff_acl_access: that one is a
@@ -544,7 +945,7 @@ export const deviceTools = [
   {
     name: "tailscale_batch_update_posture_attributes",
     description:
-      "Batch update custom posture attributes across multiple devices. Each attribute key must start with 'custom:'. Uses JSON Merge Patch semantics -- pass null as the attribute config to delete.",
+      "Batch update custom posture attributes across multiple devices. Each attribute key must start with 'custom:'. Uses JSON Merge Patch semantics -- pass null as the attribute config to delete. Pass dryRun: true to run the same local validations and report the device ids, attribute keys, and delete/set counts without sending the PATCH.",
     annotations: {
       title: "Batch update posture attributes",
       readOnlyHint: false,
@@ -579,10 +980,15 @@ export const deviceTools = [
         .max(200)
         .optional()
         .describe("Optional comment added to the audit log explaining why attributes are being set (max 200 chars)"),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe("Validate and report what would be sent without sending the PATCH. Default false."),
     }),
     handler: async (input: {
       nodes: Record<string, Record<string, { value: string | number | boolean; expiry?: string } | null>>;
       comment?: string;
+      dryRun?: boolean;
     }) => {
       const invalidKeys: string[] = [];
       for (const attrs of Object.values(input.nodes)) {
@@ -601,6 +1007,27 @@ export const deviceTools = [
         for (const [key, config] of Object.entries(attrs)) {
           if (config?.expiry !== undefined) assertRFC3339(config.expiry, `expiry for ${deviceId} ${key}`);
         }
+      }
+      if (input.dryRun === true) {
+        // After both local validations, so a dry run still rejects a bad key or
+        // a malformed expiry -- and sends no PATCH.
+        const entries = Object.entries(input.nodes);
+        const attributeKeys = new Set<string>();
+        let deletes = 0;
+        let sets = 0;
+        for (const [, attrs] of entries) {
+          for (const [key, config] of Object.entries(attrs)) {
+            attributeKeys.add(key);
+            if (config === null) deletes++;
+            else sets++;
+          }
+        }
+        return dryRunResponse("tailscale_batch_update_posture_attributes", {
+          deviceIds: entries.map(([deviceId]) => deviceId),
+          attributeKeys: [...attributeKeys],
+          deletes,
+          sets,
+        });
       }
       const body: Record<string, unknown> = { nodes: input.nodes };
       if (input.comment !== undefined) body.comment = input.comment;

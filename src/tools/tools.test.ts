@@ -41,10 +41,10 @@ const allTools = [
 // the per-module assertions below and the total assertion both read from this.
 const EXPECTED_MODULE_COUNTS: Array<[string, ReadonlyArray<unknown>, number]> = [
   ["statusTools", statusTools, 1],
-  ["deviceTools", deviceTools, 17],
-  ["aclTools", aclTools, 5],
+  ["deviceTools", deviceTools, 18],
+  ["aclTools", aclTools, 6],
   ["dnsTools", dnsTools, 11],
-  ["keyTools", keyTools, 9],
+  ["keyTools", keyTools, 10],
   ["userTools", userTools, 7],
   ["tailnetTools", tailnetTools, 5],
   ["tailnetsTools", tailnetsTools, 3],
@@ -54,7 +54,7 @@ const EXPECTED_MODULE_COUNTS: Array<[string, ReadonlyArray<unknown>, number]> = 
   ["inviteTools", inviteTools, 11],
   ["serviceTools", serviceTools, 8],
   ["logStreamingTools", logStreamingTools, 7],
-  ["localCliTools", localCliTools, 12],
+  ["localCliTools", localCliTools, 14],
 ];
 
 const EXPECTED_TOTAL = EXPECTED_MODULE_COUNTS.reduce((sum, [, , count]) => sum + count, 0);
@@ -89,6 +89,7 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_get_device",
   "tailscale_get_device_routes",
   "tailscale_get_device_posture_attributes",
+  "tailscale_find_devices",
   // acl
   "tailscale_get_acl",
   "tailscale_validate_acl",
@@ -150,6 +151,8 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_dns_query",
   "tailscale_lock_status",
   "tailscale_lock_log",
+  "tailscale_local_serve_status",
+  "tailscale_local_funnel_status",
 ]);
 
 // The complete destructive surface, pinned by name. Unlike readOnlyHint this
@@ -212,6 +215,7 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_batch_update_posture_attributes",
   // acl
   "tailscale_update_acl",
+  "tailscale_apply_acl",
   // dns
   "tailscale_set_nameservers",
   "tailscale_set_search_paths",
@@ -223,6 +227,7 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "tailscale_delete_key",
   "tailscale_delete_oauth_app",
   "tailscale_update_key",
+  "tailscale_update_oauth_app",
   // users
   "tailscale_suspend_user",
   "tailscale_delete_user",
@@ -264,6 +269,7 @@ const toolVerb = (name: string) => name.replace(/^tailscale_/, "").split("_")[0]
 // enforcing a naming convention the source does not otherwise enforce.
 const TITLE_VERBS: ReadonlySet<string> = new Set([
   "accept",
+  "apply",
   "approve",
   "authorize",
   "batch",
@@ -271,6 +277,7 @@ const TITLE_VERBS: ReadonlySet<string> = new Set([
   "deauthorize",
   "delete",
   "expire",
+  "find",
   "get",
   "list",
   "preview",

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { apiGet, tailnetSegment } from "../api.js";
+import { type ApiResponse, apiGet, tailnetSegment } from "../api.js";
 
 /**
  * Validate that a string is a valid RFC3339 date-time.
@@ -116,11 +116,224 @@ function isoSecond(now: Date): string {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Bounding for the two log endpoints.
+//
+// Both endpoints can answer a 30-day window with megabytes of entries, which
+// then land inline in the tool result. These options are strictly additive: when
+// none of them is supplied the handler returns the apiGet result unchanged
+// (byte-identical to the pre-bounding behavior), so an existing caller sees
+// exactly what it saw before.
+//
+// Response shapes observed in this repo: the tests mock both endpoints with
+// `{ logs: [] }` (handlers.test.ts), and the live integration suite reads
+// `data.logs` as an array on both. The Tailscale API also documents the audit
+// log as a bare JSON array in some versions, so the container is detected rather
+// than assumed: array -> entries = body; object with a `logs` array -> entries =
+// body.logs; object with an `entries` array -> entries = body.entries. Anything
+// else is returned untouched -- an unrecognized body is never an error here.
+// ---------------------------------------------------------------------------
+
+const LOG_MAX_ENTRIES_DEFAULT = 200;
+const LOG_MAX_ENTRIES_LIMIT = 2000;
+
+type LogEntryLocation =
+  | { container: "array"; entries: unknown[] }
+  | { container: "logs" | "entries"; entries: unknown[] };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Locate the entry array in a log response body, or null when there is none. */
+function locateLogEntries(body: unknown): LogEntryLocation | null {
+  if (Array.isArray(body)) return { container: "array", entries: body };
+  if (isRecord(body)) {
+    if (Array.isArray(body.logs)) return { container: "logs", entries: body.logs };
+    if (Array.isArray(body.entries)) return { container: "entries", entries: body.entries };
+  }
+  return null;
+}
+
+/**
+ * Earliest and latest timestamp observed across `entries`, or null when no
+ * entry carries a parseable timestamp under any of `keys`.
+ *
+ * The key name on a log entry is not pinned by anything in this repo (the
+ * mocked entries are empty), so each tool passes its candidates in priority
+ * order -- `created`, `timestamp`, `logged`, `when`, `time` for the audit log
+ * (best-effort fallbacks), `logged` then `created` for flow logs -- and the
+ * first key on an entry that yields a parseable timestamp wins. The raw
+ * strings are reported back rather than a reformatted date, so what the
+ * caller sees is what the API sent.
+ */
+function observeTimeRange(
+  entries: readonly unknown[],
+  keys: readonly string[],
+): { earliest: string; latest: string } | null {
+  let earliestMs: number | undefined;
+  let latestMs: number | undefined;
+  let earliest = "";
+  let latest = "";
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    for (const key of keys) {
+      const value = entry[key];
+      if (typeof value !== "string") continue;
+      const ms = Date.parse(value);
+      if (Number.isNaN(ms)) continue;
+      if (earliestMs === undefined || ms < earliestMs) {
+        earliestMs = ms;
+        earliest = value;
+      }
+      if (latestMs === undefined || ms > latestMs) {
+        latestMs = ms;
+        latest = value;
+      }
+      break;
+    }
+  }
+  return earliestMs === undefined ? null : { earliest, latest };
+}
+
+type LogBoundingOptions = {
+  /** Truncate to this many entries (default 200). Ignored in summary mode. */
+  maxEntries?: number;
+  /** Return an aggregated summary instead of raw entries. */
+  summary?: boolean;
+  /** Client-side keep-only filter on the entry's `nodeId` field. */
+  nodeId?: string;
+  /** Timestamp keys to inspect, in priority order. */
+  timestampKeys: readonly string[];
+  /** Name of the per-bucket count map in summary mode. */
+  groupKey: string;
+  /** Bucket an entry belongs to; "unknown" when the field is absent. */
+  groupOf: (entry: unknown) => string;
+};
+
+/**
+ * Apply the bounding options to an apiGet result for a log endpoint.
+ *
+ * Returns `res` untouched when no bounding option was supplied, when the call
+ * failed, or when the body has no recognizable entry array -- the "never throw,
+ * never invent" rule for shapes we do not recognize.
+ *
+ * Transformed shape: the original object's keys other than the entry container
+ * are preserved at the top level of `data` (the container key is dropped so the
+ * full untruncated array never rides along), with entries always reported under
+ * `logs`. `total` counts entries received from the API, `matched` counts entries
+ * surviving the client-side `nodeId` filter, `returned` counts entries in the
+ * sliced `logs` array, and `truncated` says whether anything was cut. Summary
+ * mode returns the same totals plus a `summary` object carrying the per-bucket
+ * counts and the observed time range, built from the entries received before
+ * truncation (and after the `nodeId` filter, when one was supplied), with no
+ * raw entries at all.
+ */
+function boundLogResponse(res: ApiResponse<unknown>, opts: LogBoundingOptions): ApiResponse<unknown> {
+  // No bounding option requested: byte-identical to the unbounded path.
+  if (opts.maxEntries === undefined && opts.summary !== true && opts.nodeId === undefined) return res;
+  if (!res.ok) return res;
+  const located = locateLogEntries(res.data);
+  if (!located) return res;
+
+  const total = located.entries.length;
+  const filtered =
+    opts.nodeId === undefined
+      ? located.entries
+      : located.entries.filter((entry) => isRecord(entry) && entry.nodeId === opts.nodeId);
+  const matched = filtered.length;
+
+  // Everything but the entry container survives on the transformed object. The
+  // container key is removed rather than copied: leaving `entries` in place
+  // beside a sliced `logs` would ship the full array the truncation exists to
+  // avoid.
+  const rest: Record<string, unknown> = isRecord(res.data)
+    ? Object.fromEntries(Object.entries(res.data).filter(([key]) => key !== "logs" && key !== "entries"))
+    : {};
+
+  if (opts.summary === true) {
+    // Null-prototype map: a bucket key such as "constructor", "toString" or
+    // "__proto__" would otherwise read an inherited member as the running count
+    // (`counts["constructor"] ?? 0` is Object, and Object + 1 is a string), and
+    // "__proto__" would assign the prototype instead of counting. Entries are
+    // counted, not merged, so JSON.stringify of a null-prototype object produces
+    // the same JSON object shape.
+    const counts: Record<string, number> = Object.create(null);
+    for (const entry of filtered) {
+      const bucket = opts.groupOf(entry);
+      counts[bucket] = (counts[bucket] ?? 0) + 1;
+    }
+    return {
+      ok: true,
+      status: res.status,
+      data: {
+        ...rest,
+        total,
+        matched,
+        summary: {
+          total,
+          matched,
+          [opts.groupKey]: counts,
+          timeRange: observeTimeRange(filtered, opts.timestampKeys),
+        },
+      },
+    };
+  }
+
+  const limit = opts.maxEntries ?? LOG_MAX_ENTRIES_DEFAULT;
+  const sliced = filtered.slice(0, limit);
+  return {
+    ok: true,
+    status: res.status,
+    data: {
+      ...rest,
+      logs: sliced,
+      total,
+      matched,
+      returned: sliced.length,
+      truncated: matched > sliced.length,
+    },
+  };
+}
+
+// Flow-log entries are reported by node; the API's field name is not pinned by
+// anything in this repo, so the filter and the per-node counts read `nodeId`
+// when the entry carries it and bucket it as "unknown" otherwise. Client-side
+// only: the endpoint documents just start and end, so no query parameter is
+// invented for it.
+const networkEntryGroup = (entry: unknown): string =>
+  isRecord(entry) && typeof entry.nodeId === "string" ? entry.nodeId : "unknown";
+
+// Audit entries: per-event-type counts read `eventType` first, then `event`
+// (both take precedence over a composed name -- the repo's mocked entries use
+// `eventType`, and the live suite's notes `event` as the field the server-side
+// `event` filter takes on its own path). Neither field is confirmed on a real
+// configuration audit entry: src/integration.test.ts records that the real
+// entry carries no `event` field, and the event name is composed from
+// target.type, action and (when present) target.property -- e.g.
+// "NODE.CREATE", or "TAILNET.UPDATE.ACL" for a target carrying
+// `property: "ACL"`. The composition mirrors integration.test.ts's own
+// `[target.type, action, target.property].filter(Boolean).join(".")`, so the
+// bucket names line up with the repo's named events and with the strings the
+// integration suite feeds the server-side `event` filter. An entry carrying
+// neither an explicit field nor a composable shape counts as "unknown".
+const auditEntryEventType = (entry: unknown): string => {
+  if (!isRecord(entry)) return "unknown";
+  if (typeof entry.eventType === "string") return entry.eventType;
+  if (typeof entry.event === "string") return entry.event;
+  const target = isRecord(entry.target) ? entry.target : undefined;
+  const parts = [target?.type, entry.action, target?.property].filter(
+    (part): part is string => typeof part === "string" && part !== "",
+  );
+  if (parts.length > 0) return parts.join(".");
+  return "unknown";
+};
+
 export const auditTools = [
   {
     name: "tailscale_get_audit_log",
     description:
-      "Get the tailnet audit/configuration log. Shows who changed what and when -- useful for troubleshooting and compliance. Optional actor, target and event filters narrow the query server-side, so a targeted question doesn't have to pull the whole window.",
+      "Get the tailnet audit/configuration log. Shows who changed what and when -- useful for troubleshooting and compliance. Optional actor, target and event filters narrow the query server-side, so a targeted question doesn't have to pull the whole window. A wide window can return a very large body, so the result can be bounded client-side: maxEntries (default 200, max 2000) truncates the returned entries and reports total, returned and truncated, and summary: true returns aggregated counts instead of raw entries (total entries, per-event-type counts, earliest and latest timestamp observed). Both options build on the entries received before truncation. With neither option the response is passed through unchanged. When transformed, the response shape is { ok, status, data: { ...other fields, logs, total, returned, truncated } } for a body that carried an object, or { ok, status, data: { logs, total, returned, truncated } } for one that carried a bare array. The entries array is detected at data, data.logs or data.entries; a body with none of those is passed through untouched.",
     annotations: {
       title: "Get audit log",
       readOnlyHint: true,
@@ -173,8 +386,31 @@ export const auditTools = [
         .describe(
           "Server-side filter: one event type from Tailscale's audit event list, e.g. 'TAILNET.UPDATE.ACL', 'TAILNET.UPDATE.DNS_CONFIG', 'NODE.CREATE', 'NODE.DELETE', 'API_KEY.CREATE', 'USER.UPDATE.USER_ROLE', 'WEBHOOK_ENDPOINT.CREATE'. Not a closed set -- the list keeps growing. One value per call, as for actor.",
         ),
+      maxEntries: z
+        .number()
+        .int()
+        .min(1)
+        .max(LOG_MAX_ENTRIES_LIMIT)
+        .optional()
+        .describe(
+          `Client-side cap on returned entries (default ${LOG_MAX_ENTRIES_DEFAULT}, max ${LOG_MAX_ENTRIES_LIMIT}). The total matched count is always reported.`,
+        ),
+      summary: z
+        .boolean()
+        .optional()
+        .describe(
+          "When true, return an aggregated summary (total entries, per-event-type counts -- the entry's eventType/event when present, otherwise the name composed from target.type, action and target.property -- and earliest and latest timestamp observed) instead of raw entries.",
+        ),
     }),
-    handler: async (input: { start: string; end?: string; actor?: string[]; target?: string[]; event?: string[] }) => {
+    handler: async (input: {
+      start: string;
+      end?: string;
+      actor?: string[];
+      target?: string[];
+      event?: string[];
+      maxEntries?: number;
+      summary?: boolean;
+    }) => {
       assertRFC3339(input.start, "start");
       if (input.end) assertRFC3339(input.end, "end");
       // Truthiness, not `??`: assertLogRange treats "" as <now>, and a `??` here
@@ -189,13 +425,24 @@ export const auditTools = [
       for (const actor of input.actor ?? []) params.append("actor", actor);
       for (const target of input.target ?? []) params.append("target", target);
       for (const event of input.event ?? []) params.append("event", event);
-      return apiGet(`/tailnet/${tailnetSegment()}/logging/configuration?${params}`);
+      const res = await apiGet(`/tailnet/${tailnetSegment()}/logging/configuration?${params}`);
+      return boundLogResponse(res, {
+        maxEntries: input.maxEntries,
+        summary: input.summary,
+        // Best-effort fallbacks, in priority order: the audit entry's timestamp
+        // field name is not pinned by anything in this repo (the mocked entries
+        // are empty), so the first key on an entry that yields a parseable
+        // timestamp wins and the raw string is reported back.
+        timestampKeys: ["created", "timestamp", "logged", "when", "time"],
+        groupKey: "eventTypes",
+        groupOf: auditEntryEventType,
+      });
     },
   },
   {
     name: "tailscale_get_network_flow_logs",
     description:
-      "Get network traffic flow logs showing connections between devices. Shows source/destination nodes, timestamps, and traffic metadata -- useful for security monitoring and debugging connectivity.",
+      "Get network traffic flow logs showing connections between devices. Shows source/destination nodes, timestamps, and traffic metadata -- useful for security monitoring and debugging connectivity. A wide window can return a very large body, so the result can be bounded client-side: maxEntries (default 200, max 2000) truncates the returned entries and reports total, returned and truncated; nodeId keeps only entries whose nodeId field matches (client-side, when the entry carries one -- the API exposes no node filter); and summary: true returns aggregated counts instead of raw entries (total entries, per-node entry counts, earliest and latest timestamp observed). All three build on the entries received before truncation. With none of them the response is passed through unchanged. When transformed, the response shape is { ok, status, data: { ...other fields, logs, total, returned, truncated } } for a body that carried an object, or { ok, status, data: { logs, total, returned, truncated } } for one that carried a bare array. The entries array is detected at data, data.logs or data.entries; a body with none of those is passed through untouched.",
     annotations: {
       title: "Get network flow logs",
       readOnlyHint: true,
@@ -213,8 +460,37 @@ export const auditTools = [
         .describe(
           "End time in RFC3339 format. Optional: when omitted the tool sends the current time, which Tailscale's API requires.",
         ),
+      maxEntries: z
+        .number()
+        .int()
+        .min(1)
+        .max(LOG_MAX_ENTRIES_LIMIT)
+        .optional()
+        .describe(
+          `Client-side cap on returned entries (default ${LOG_MAX_ENTRIES_DEFAULT}, max ${LOG_MAX_ENTRIES_LIMIT}). The total entry count is always reported.`,
+        ),
+      nodeId: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe(
+          "Client-side filter: keep only entries whose nodeId field matches this value exactly (e.g. 'nPM2KNuedB21DEVEL'). Applied when the entry carries a nodeId -- entries without one are dropped when this filter is set. No server-side query parameter is sent; the API documents only start and end.",
+        ),
+      summary: z
+        .boolean()
+        .optional()
+        .describe(
+          "When true, return an aggregated summary (total entries, per-node entry counts, earliest and latest timestamp observed) instead of raw entries.",
+        ),
     }),
-    handler: async (input: { start: string; end?: string }) => {
+    handler: async (input: {
+      start: string;
+      end?: string;
+      maxEntries?: number;
+      nodeId?: string;
+      summary?: boolean;
+    }) => {
       assertRFC3339(input.start, "start");
       if (input.end) assertRFC3339(input.end, "end");
       // Same three lines as tailscale_get_audit_log above, and deliberately not
@@ -223,7 +499,15 @@ export const auditTools = [
       const wireEnd = input.end ? input.end : isoSecond(new Date());
       assertLogRange(input.start, input.end, "tailscale_get_network_flow_logs", Date.parse(wireEnd));
       const params = new URLSearchParams({ start: input.start, end: wireEnd });
-      return apiGet(`/tailnet/${tailnetSegment()}/logging/network?${params}`);
+      const res = await apiGet(`/tailnet/${tailnetSegment()}/logging/network?${params}`);
+      return boundLogResponse(res, {
+        maxEntries: input.maxEntries,
+        summary: input.summary,
+        nodeId: input.nodeId,
+        timestampKeys: ["logged", "created"],
+        groupKey: "perNode",
+        groupOf: networkEntryGroup,
+      });
     },
   },
 ] as const;

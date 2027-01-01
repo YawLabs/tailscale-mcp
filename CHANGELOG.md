@@ -23,6 +23,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `tailscale_find_devices` (devices group, 17 -> 18): one read-only call over the tailnet device list with client-side predicates the API cannot express — `query` (name/hostname/address substring), `os`, `tag`, `authorized`, `staleDays` (a device connected now is never stale; a never-seen device counts as stale), `expiringWithinDays` (skips `keyExpiryDisabled`, includes past-due expiries), `keyExpiryDisabled` — plus `select` projection and a `limit` (default 100, max 500) with `totalDevices`/`matched`/`truncated` reporting.
+- `tailscale_apply_acl` (acl group, 5 -> 6): the guarded ACL path in one call — strips the get-ACL ETag footer, validates the policy, runs the same access diff as `tailscale_diff_acl_access`, and refuses the write if anyone would lose access or the comparison could not cover everyone (failed previews, cap, 60s budget, auth stop) unless `allowAccessLoss: true` or `skipAccessCheck: true`. Added to `FORCED_APPROVAL_TOOLS`.
+- `tailscale_update_oauth_app` (keys group, 9 -> 10): read-merge-PUT for an OAuth App's `name`, `description`, `redirectUris`, `scopes` and `allowedNodeAttributes`; refuses when the read is unusable so a sparse PUT cannot clear the app's config. Added to `FORCED_APPROVAL_TOOLS`.
+- Two opt-in local-CLI diagnostics (local-cli 12 -> 14): `tailscale_local_serve_status` (`tailscale serve status --json`) and `tailscale_local_funnel_status` (`tailscale funnel status --json`); `{}` is the valid "nothing configured" answer.
+- `dryRun: true` on `tailscale_delete_device`, `tailscale_deauthorize_device`, `tailscale_set_devices_authorized`, `tailscale_batch_update_posture_attributes`, `tailscale_delete_key`, `tailscale_delete_oauth_app`, `tailscale_delete_user`, `tailscale_suspend_user`, `tailscale_delete_tailnet` and `tailscale_set_dns_configuration`: runs the same local checks (identifier validation, confirm fields, `custom:`/RFC3339 validation) and returns the plan with `dryRun: true` without sending a write.
+- `merge: true` on `tailscale_set_dns_configuration`: reads `/dns/configuration` and overlays the supplied fields (preferences deep-merged, collections replaced wholesale); fails closed when the read returns no usable configuration.
+- `add`/`remove` on `tailscale_set_device_routes` and `tailscale_set_device_tags`: read the current enabled routes / tags and POST the merged list; refuse when the read has no usable array so a merge cannot wipe the existing set. The replace-all `routes`/`tags` modes are unchanged.
+- `query` and `select` on `tailscale_list_devices`; `keyType`, `includeInvalid` and `expiringWithinDays` client-side filters on `tailscale_list_keys`; `maxEntries`, `summary` and (flow logs) `nodeId` on the two log reads; `details: true` on `tailscale_get_acl` for the API's lint/details mode (unverified against a live tailnet; falls back to the raw policy when the API ignores it).
+- `tailscale_tool_groups` now lists the served tool names (`toolNames`) and any withheld names (`withheldToolNames`) per group, so "what can I do with DNS?" is one call.
+- MCP: server `instructions` in the `initialize` response, and one prompt, `tailnet_health_check` (read-only workflow over stale/expiring devices, expiring keys, and recent audit changes).
+- `tailscale_status` and the `tailscale://tailnet/status` resource now report an `auth` block (mode `apiKey` / `oauth` / `none`, plus `oauthScopes` / `oauthTailnet` when set).
+
+### Changed
+- `tailscale_update_webhook` reads the webhook back after the PATCH and reports per field whether `endpointUrl` and `subscriptions` were `applied` or `ignored`; the always-on default subscriptions (`test`, `webhookUpdated`, `webhookDeleted`) are ignored when comparing; an unusable read-back reports `applied: null` with a `verification` note.
+- `TAILSCALE_REQUIRE_APPROVAL=1` now forces confirmation for 21 tools (up from 19): `tailscale_apply_acl` (the same write `tailscale_update_acl` gates, with an optional bypassable guard) and `tailscale_update_oauth_app` (can widen an OAuth app's scopes).
+- `destructiveHint: true` is now declared on 39 tools (up from 37): `tailscale_apply_acl`, `tailscale_update_oauth_app`. Admin-API tools 98 -> 101 (115 with `TAILSCALE_LOCAL_CLI=1`).
+- Better diagnostics: a final HTTP 429 now says how many attempts were made and points at `TAILSCALE_MAX_CONCURRENT`; a 404 names the tailnet the request was addressed to and notes that Tailscale also answers 404 when the credential cannot see the resource; an auth key (`tskey-auth-...`) in `TAILSCALE_API_KEY` is refused up front with the right console link; startup prints an `auth not configured` line (with the specific problem) when credentials are missing or malformed, and warns when `TAILSCALE_LOCAL_CLI=1` is combined with a profile/tools filter that drops the `local-cli` group.
+
+### Fixed
+- Read-merge writes now fail closed on an empty or unrecognised read instead of merging against `{}`: `tailscale_set_dns_configuration` (`merge`), `tailscale_set_device_routes`/`tailscale_set_device_tags` (`add`/`remove`) and `tailscale_update_oauth_app` no longer risk a sparse or empty-list write wiping existing configuration.
+- `tailscale_apply_acl` refuses to write when the access comparison could not cover everyone (failed previews or truncation), not only when a compared user is known to lose access.
+- Log `summary` counts use a null-prototype map, so a nodeId or event name like `constructor`/`__proto__` cannot corrupt the counts; the audit summary composes the event name from `target.type` / `action` / `target.property` when the entry carries no `eventType`/`event`, and reads more timestamp field names as fallbacks.
+- `tailscale_find_devices` / `tailscale_list_devices` skip non-object device rows instead of throwing, count an empty/whitespace `lastSeen` as never-seen, and report `unmatchedSelectFields` when `select` names fields no row carried.
+
+
 ## [0.29.3] -- 2026-12-23
 
 ### Changed

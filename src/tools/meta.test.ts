@@ -369,6 +369,41 @@ describe("buildGroupReports", () => {
     const r = buildGroupReports(state({ fullRegistry: odd, registeredNames: new Set() }));
     assert.equal(r[0]?.writes, 1, "un-annotated counts as a write here too");
   });
+
+  it("lists available tool names per group, matching registeredNames", () => {
+    // The catalog doubles as an index: every name in `toolNames` must be one the
+    // server actually serves, and every registered registry tool must appear in
+    // its group's `toolNames`. Nothing withheld appears here.
+    const registeredNames = new Set(["list_devices", "get_dns", "get_audit"]);
+    const reports = buildGroupReports(state({ registeredNames }));
+    const devices = reports.find((g) => g.group === "devices");
+    assert.deepEqual(devices?.toolNames, ["list_devices"]);
+    assert.deepEqual(devices?.withheldToolNames, ["delete_device"]);
+    const audit = reports.find((g) => g.group === "audit");
+    assert.deepEqual(audit?.toolNames, ["get_audit"]);
+    assert.equal("withheldToolNames" in (audit ?? {}), false, "nothing withheld in a full group");
+    // Sorted and complete across the whole registry: the union of toolNames is
+    // exactly registeredNames (restricted to registry members).
+    const registryNames = new Set(
+      Object.values(registry)
+        .flat()
+        .map((t) => t.name),
+    );
+    const listed = reports.flatMap((r) => r.toolNames).sort();
+    assert.deepEqual(
+      listed,
+      [...registeredNames].filter((n) => registryNames.has(n)).sort(),
+      "toolNames partitions registeredNames exactly",
+    );
+  });
+
+  it("omits withheldToolNames for an unavailable group, keeping toolNames empty", () => {
+    // Every tool in local-cli is withheld (opt-in off). toolNames is empty, and
+    // withheldToolNames still names what enabling the opt-in would add.
+    const localCli = buildGroupReports(state()).find((g) => g.group === "local-cli");
+    assert.deepEqual(localCli?.toolNames, []);
+    assert.deepEqual(localCli?.withheldToolNames, ["local_status"]);
+  });
 });
 
 describe("the catalog tool over the real registry", () => {
