@@ -134,6 +134,44 @@ const webhookSubscriptionsSchema = z
     }
   });
 
+// Outcome of one requested field after the update's read-back. "not_requested"
+// is the caller leaving the field out of the PATCH; the other two say whether
+// the value that came back matches what was asked for.
+type UpdateFieldResult = "applied" | "ignored" | "not_requested";
+
+// Events Tailscale subscribes every webhook to by default and that cannot be
+// disabled (see the audit note at the top of this file). A read-back therefore
+// always carries them even when the caller never asked for them, so an
+// exact-set comparison against the request would call every such update
+// "ignored". They are dropped from the read-back side ONLY when the caller did
+// not request them: a default the caller explicitly requested is still
+// required to be present.
+const ALWAYS_ON_WEBHOOK_SUBSCRIPTIONS: ReadonlySet<string> = new Set(["test", "webhookUpdated", "webhookDeleted"]);
+
+/**
+ * Compare a requested subscriptions list against what the webhook read-back
+ * carries, as SETS: the API is free to return the same subscriptions in any
+ * order (and duplicates collapse the same way on both sides), so only
+ * membership counts. A read-back that is not an array of strings cannot match.
+ * Always-on defaults (ALWAYS_ON_WEBHOOK_SUBSCRIPTIONS) in the read-back are
+ * left out of the comparison unless the caller requested them.
+ */
+function sameSubscriptionSet(requested: readonly string[], actual: unknown): boolean {
+  if (!Array.isArray(actual)) return false;
+  const requestedSet = new Set(requested);
+  const actualSet = new Set<string>();
+  for (const value of actual) {
+    if (typeof value !== "string") return false;
+    if (ALWAYS_ON_WEBHOOK_SUBSCRIPTIONS.has(value) && !requestedSet.has(value)) continue;
+    actualSet.add(value);
+  }
+  if (actualSet.size !== requestedSet.size) return false;
+  for (const value of requestedSet) {
+    if (!actualSet.has(value)) return false;
+  }
+  return true;
+}
+
 export const webhookTools = [
   {
     name: "tailscale_list_webhooks",
@@ -209,14 +247,17 @@ export const webhookTools = [
   },
   {
     name: "tailscale_update_webhook",
-    // endpointUrl on this PATCH is NOT verified upstream: the OpenAPI spec's
+    // endpointUrl on this PATCH is NOT guaranteed upstream: the OpenAPI spec's
     // PATCH body carries subscriptions alone, so the API may reject the field or
     // return 200 and ignore it -- the harmful case, where events keep flowing
     // to the old URL. Tracked as finding C4, gated on the live probe
-    // P7-C4-webhook-patch (scripts/lib/probe-plans/p7-c4-webhook-patch.mjs);
-    // keep or remove the field according to its result.
+    // P7-C4-webhook-patch (scripts/lib/probe-plans/p7-c4-webhook-patch.mjs).
+    // Instead of relying on the probe's answer, the handler now reads the
+    // webhook back after a successful PATCH and reports per-field whether the
+    // requested change actually landed, so a silent ignore is visible to the
+    // caller rather than inferred from the 200.
     description:
-      "Update an existing webhook's subscriptions and/or endpoint URL. UNVERIFIED: Tailscale's API spec documents only `subscriptions` on this update, so a changed `endpointUrl` may be ignored while the call still succeeds -- confirm by reading the webhook back afterwards, and if the URL did not change, create a new webhook and delete this one.",
+      "Update an existing webhook's subscriptions and/or endpoint URL. Every update is VERIFIED by reading the webhook back after the PATCH succeeds: the response reports, per requested field, whether it was `applied` or silently `ignored` by the API (`applied: true` only when every requested field matched), together with the webhook object as it now stands. Subscriptions are compared as sets, ignoring the always-on defaults Tailscale adds to every webhook (`test`, `webhookUpdated`, `webhookDeleted`) unless you requested one of them explicitly -- so a read-back carrying those in addition to what you asked for still reports `applied`. Tailscale's API spec documents only `subscriptions` on this update, so a changed `endpointUrl` may be accepted with a 200 yet not applied -- if `endpointUrl` shows ignored, the webhook keeps delivering to the old URL, so create a new webhook and delete this one. If the read-back itself fails or returns no usable webhook object (e.g. an empty 2xx body), the PATCH still succeeded but `applied` is null and a `verification` note says the change is unconfirmed.",
     annotations: {
       title: "Update webhook",
       readOnlyHint: false,
@@ -240,7 +281,82 @@ export const webhookTools = [
       if (Object.keys(body).length === 0) {
         throw new Error("No fields to update. Provide at least one of: endpointUrl, subscriptions.");
       }
-      return apiPatch(`/webhooks/${encPath(input.webhookId)}`, body);
+      const webhookPath = `/webhooks/${encPath(input.webhookId)}`;
+      const patchResponse = await apiPatch(webhookPath, body);
+
+      // A failed PATCH is returned as-is: there is nothing to verify, and the
+      // error envelope (status, message, ambiguous-delete annotation) is the
+      // answer the caller wants.
+      if (!patchResponse.ok) return patchResponse;
+
+      // Read the webhook back through the SAME path both handlers use for a
+      // single webhook (`/webhooks/{id}`, not the tailnet-scoped list path).
+      const readBack = await apiGet(webhookPath);
+      if (!readBack.ok) {
+        // The PATCH succeeded; only the confirmation is missing. Keep ok:true
+        // so a caller does not retry a write that already landed, and say
+        // plainly that the change is unconfirmed.
+        return {
+          ok: true,
+          status: patchResponse.status,
+          data: {
+            applied: null,
+            verification: {
+              error: readBack.error || `HTTP ${readBack.status}`,
+              note: "the PATCH succeeded but the read-back failed, so the change is unconfirmed",
+            },
+          },
+        };
+      }
+
+      const webhook = readBack.data;
+      // An ok:true read-back with no usable object (an empty 2xx body carries
+      // no `data` at all) says nothing about what landed. Coercing it to {}
+      // would report every requested field as "ignored" -- a verdict the empty
+      // body does not support. Treat it like a failed read-back: applied:null.
+      if (webhook === null || typeof webhook !== "object" || Array.isArray(webhook)) {
+        return {
+          ok: true,
+          status: patchResponse.status,
+          data: {
+            applied: null,
+            verification: {
+              error: "read-back returned no webhook object",
+              note: "the PATCH succeeded but the read-back returned no usable body, so the change is unconfirmed",
+            },
+          },
+        };
+      }
+      const returned = webhook as {
+        endpointUrl?: unknown;
+        subscriptions?: unknown;
+      };
+
+      const endpointUrlResult: UpdateFieldResult =
+        input.endpointUrl === undefined
+          ? "not_requested"
+          : returned.endpointUrl === input.endpointUrl
+            ? "applied"
+            : "ignored";
+      const subscriptionsResult: UpdateFieldResult =
+        input.subscriptions === undefined
+          ? "not_requested"
+          : sameSubscriptionSet(input.subscriptions, returned.subscriptions)
+            ? "applied"
+            : "ignored";
+
+      return {
+        ok: true,
+        status: patchResponse.status,
+        data: {
+          applied: endpointUrlResult !== "ignored" && subscriptionsResult !== "ignored",
+          results: {
+            endpointUrl: endpointUrlResult,
+            subscriptions: subscriptionsResult,
+          },
+          webhook,
+        },
+      };
     },
   },
   {

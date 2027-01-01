@@ -169,9 +169,11 @@ describe("org-tailnets tools", () => {
     it("DELETEs the tailnet when confirmation matches", async () => {
       let capturedUrl = "";
       let capturedMethod = "";
+      const methods: string[] = [];
       globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = typeof input === "string" ? input : input.toString();
         capturedMethod = init?.method ?? "";
+        methods.push(capturedMethod);
         return mockFetchResponse(200, {});
       };
       const handler = findTailnetsTool("tailscale_delete_tailnet").handler as (i: unknown) => Promise<unknown>;
@@ -179,6 +181,9 @@ describe("org-tailnets tools", () => {
       assert.equal(capturedMethod, "DELETE");
       assert.ok(capturedUrl.endsWith("/tailnet/test.ts.net"), `got ${capturedUrl}`);
       assert.ok(res.ok);
+      // Exactly one request: a dryRun regression that reads before deleting, or
+      // an extra GET ahead of the DELETE, would show up here.
+      assert.deepEqual(methods, ["DELETE"]);
     });
 
     it("confirms against TAILSCALE_OAUTH_TAILNET when it is set", async () => {

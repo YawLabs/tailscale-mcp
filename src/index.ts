@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { hasUsableCredentials, isOAuthInUse } from "./api.js";
+import { getCredentialProblem, hasUsableCredentials, isOAuthInUse } from "./api.js";
 import { CliFailure, deployAcl, validateAcl } from "./cli.js";
 import { securityOptInWarning } from "./env-flag.js";
 import { filterTools, PROFILES, parseReadonlyFlag } from "./filter.js";
@@ -342,10 +342,23 @@ if (!cliSubcommandHandled) {
     );
   }
 
-  const server = new McpServer({
-    name: "@yawlabs/tailscale-mcp",
-    version,
-  });
+  const server = new McpServer(
+    {
+      name: "@yawlabs/tailscale-mcp",
+      version,
+    },
+    {
+      // Server-level orientation, sent once in the initialize response. The
+      // tool descriptions explain each call; nothing else tells an agent where
+      // to start, that a deviceId is a nodeId, or that an apparently missing
+      // tool may just be withheld by configuration.
+      instructions:
+        "Manage a Tailscale tailnet through the v2 admin API. Start with tailscale_status to confirm credentials and see the resolved tailnet. " +
+        "'deviceId' parameters take the device's nodeId (e.g. nPM2KNuedB21DEVEL) from tailscale_list_devices; the numeric id also works. " +
+        "If a Tailscale tool you expected is absent, call tailscale_tool_groups to check whether it is withheld by this server's configuration rather than assuming it does not exist. " +
+        "For ACL changes prefer tailscale_apply_acl, which validates and checks who loses access before writing. Read-only tools never mutate the tailnet.",
+    },
+  );
 
   const requireApproval = isRequireApprovalEnabled(process.env);
   // The catalog tool, registered BEFORE the filtered set and outside it: no filter
@@ -472,6 +485,36 @@ if (!cliSubcommandHandled) {
     );
   }
 
+  // One MCP prompt as a starting point for a common workflow. Prompts are
+  // user-invoked templates (prompts/list + prompts/get), so this does not cost
+  // anything in tools/list and gives clients that surface prompts a one-click
+  // "tailnet health check" that points at the right tools in the right order.
+  server.registerPrompt(
+    "tailnet_health_check",
+    {
+      title: "Tailnet health check",
+      description:
+        "Walk the tailnet for common problems: stale or expiring devices, keys that need rotation, and DNS/ACL sanity. Read-only.",
+    },
+    () => ({
+      messages: [
+        {
+          role: "user" as const,
+          content: {
+            type: "text" as const,
+            text:
+              "Do a read-only health check of my Tailscale tailnet. " +
+              "1) Call tailscale_status to confirm credentials and the resolved tailnet. " +
+              "2) Call tailscale_find_devices with staleDays: 30 and separately with expiringWithinDays: 7, and summarize which devices need attention (remember that a device connected now never carries lastSeen). " +
+              "3) Call tailscale_list_keys with expiringWithinDays: 14 and flag keys that expire soon or are invalid. " +
+              "4) Call tailscale_get_audit_log for the last 7 days and summarize any ACL, DNS or user-role changes worth reviewing. " +
+              "Report findings grouped by severity; do not change anything.",
+          },
+        },
+      ],
+    }),
+  );
+
   const transport = new StdioServerTransport();
   // Non-TLA connect: the binary build bundles to CJS via esbuild, which cannot
   // emit top-level await. The original `await server.connect(transport)` is
@@ -515,6 +558,29 @@ if (!cliSubcommandHandled) {
   // Same resolution rules as a real request (trimmed, API key wins), so a
   // whitespace-only key does not count as "working creds" here.
   const hasCreds = hasUsableCredentials();
+  if (!hasCreds) {
+    // A fresh install used to print only the ready banner and wait for the
+    // first tool call to fail. Say at startup that auth is not configured yet
+    // (and why, when the placeholder is malformed) so the operator has the
+    // setup step before anything fails.
+    const problem = getCredentialProblem();
+    console.error(
+      `@yawlabs/tailscale-mcp: auth not configured -- set TAILSCALE_API_KEY (tskey-api-...) or TAILSCALE_OAUTH_CLIENT_ID and TAILSCALE_OAUTH_CLIENT_SECRET in the MCP client's env.` +
+        (problem ? ` (${problem})` : ""),
+    );
+  }
+
+  // TAILSCALE_LOCAL_CLI=1 registers the local-cli group, but TAILSCALE_PROFILE
+  // (or a TAILSCALE_TOOLS list that leaves it out) intersects it back out. The
+  // banner still says local-cli=on, so without this line the operator believes
+  // the CLI tools are available while none are served.
+  const localCliNames = new Set((toolGroups["local-cli"] ?? []).map((t) => t.name));
+  const localCliRegistered = allTools.some((t) => localCliNames.has(t.name));
+  if (localCliEnabled && !localCliRegistered) {
+    console.error(
+      `@yawlabs/tailscale-mcp: TAILSCALE_LOCAL_CLI is enabled but the load filter (TAILSCALE_PROFILE/TAILSCALE_TOOLS) removed the local-cli group, so no local CLI tools are served. Add local-cli to TAILSCALE_TOOLS or use TAILSCALE_PROFILE=full to keep them.`,
+    );
+  }
 
   // Not folded into the one-line banner: formatBannerFilterSuffix stays a small pure
   // function, and this needs room to be specific.

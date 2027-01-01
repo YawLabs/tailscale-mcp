@@ -133,10 +133,16 @@ describe("Tool handlers", () => {
       };
 
       const handler = findTool(statusTools, "tailscale_status").handler;
-      const result = (await handler()) as { ok: boolean; data: { deviceCount: number; connected: boolean } };
+      const result = (await handler()) as {
+        ok: boolean;
+        data: { deviceCount: number; connected: boolean; auth?: { mode?: string } };
+      };
       assert.ok(result.ok);
       assert.equal(result.data.deviceCount, 2);
       assert.equal(result.data.connected, true);
+      // The harness sets TAILSCALE_API_KEY, so the reported credential mode is
+      // apiKey -- the status tool's answer to "which credential am I using".
+      assert.equal(result.data.auth?.mode, "apiKey");
       assert.ok(urls.some((u) => u.includes("/devices")));
       assert.ok(urls.some((u) => u.includes("/settings")));
       assert.ok(peak >= 2, `expected the two GETs in flight together, peak=${peak}`);
@@ -732,10 +738,19 @@ describe("Tool handlers", () => {
       let capturedUrl: string | undefined;
       let capturedBody: string | undefined;
       globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        capturedUrl = typeof input === "string" ? input : input.toString();
-        capturedMethod = init?.method;
-        capturedBody = init?.body as string;
-        return mockFetchResponse(200, { id: "wh-123" });
+        const method = init?.method ?? "GET";
+        // The update now reads the webhook back after the PATCH to verify it
+        // landed, so capture only the PATCH and answer the read-back with the
+        // state the caller asked for.
+        if (method === "PATCH") {
+          capturedUrl = typeof input === "string" ? input : input.toString();
+          capturedMethod = method;
+          capturedBody = init?.body as string;
+        }
+        return mockFetchResponse(200, {
+          id: "wh-123",
+          subscriptions: method === "GET" ? ["nodeCreated", "policyUpdate"] : undefined,
+        });
       };
 
       const handler = findTool(webhookTools, "tailscale_update_webhook").handler as (input: {
@@ -1681,8 +1696,14 @@ describe("Tool handlers", () => {
       const { webhookTools } = await import("./tools/webhooks.js");
       let capturedBody: string | undefined;
       globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
-        capturedBody = init?.body as string;
-        return mockFetchResponse(200, { id: "wh-123" });
+        const method = init?.method ?? "GET";
+        // Read-back verification adds a GET after the PATCH; only the PATCH
+        // carries a body, and only it is asserted here.
+        if (method === "PATCH") capturedBody = init?.body as string;
+        return mockFetchResponse(200, {
+          id: "wh-123",
+          endpointUrl: method === "GET" ? "https://new.example.com/hook" : undefined,
+        });
       };
 
       const handler = findTool(webhookTools, "tailscale_update_webhook").handler as (

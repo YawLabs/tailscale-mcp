@@ -356,4 +356,43 @@ export const localCliTools = [
       return runTailscaleCli(args, { parseJson: true });
     },
   },
+  // Serve and funnel: status-only. Both subcommands have a mutating sibling
+  // (`serve reset`, `serve --https=N <target>`, `funnel reset`, `funnel ...`),
+  // which these tools deliberately do NOT expose -- an LLM-driven call must not
+  // be able to publish a local port to the tailnet or the internet. Status is a
+  // plain read.
+  //
+  // `--json` verified present on both, probed against client 1.104.6:
+  // `tailscale serve status --help` and `tailscale funnel status --help` both
+  // document `status [--json]`, and both invocations on a node with nothing
+  // configured exit 0 printing `{}` -- so an empty object is a valid success,
+  // not a "no configuration" error.
+  {
+    name: "tailscale_local_serve_status",
+    description:
+      "Report this node's Tailscale Serve configuration (`tailscale serve status --json`): which ports, handlers, paths, and local proxies are exposed within the tailnet. Reads only -- the mutating `serve` subcommands (reset, --https=N, set-config, ...) are not exposed. An empty object `{}` means nothing is currently served. Requires the tailscale CLI locally and TAILSCALE_LOCAL_CLI=1.",
+    annotations: {
+      title: "Tailscale serve status (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({}),
+    handler: async () => runTailscaleCli(["serve", "status", "--json"], { parseJson: true }),
+  },
+  {
+    name: "tailscale_local_funnel_status",
+    description:
+      "Report this node's Tailscale Funnel configuration (`tailscale funnel status --json`): which ports/handlers are exposed to the public internet, as opposed to tailnet-only serve. Reads only -- the mutating `funnel` subcommands (reset, --https=N, ...) are not exposed. An empty object `{}` means nothing is currently funneled. Requires the tailscale CLI locally and TAILSCALE_LOCAL_CLI=1.",
+    annotations: {
+      title: "Tailscale funnel status (local)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({}),
+    handler: async () => runTailscaleCli(["funnel", "status", "--json"], { parseJson: true }),
+  },
 ] as const;

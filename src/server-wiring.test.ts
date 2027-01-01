@@ -218,6 +218,26 @@ describe("server-wiring", () => {
       assert.equal(data.errors, undefined);
     });
 
+    it("reports data.auth, matching the tailscale_status tool's shape", async () => {
+      // The file-level beforeEach sets TAILSCALE_API_KEY, so the credential in
+      // use is the API key. The tool (tools/status.ts) has always included
+      // `auth: getAuthSummary()`; the resource omitted it, so a client reading
+      // tailscale://tailnet/status could not tell API-key from OAuth while
+      // tailscale_status could.
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/devices")) return mockFetchResponse(200, { devices: [] });
+        return mockFetchResponse(200, {});
+      };
+      const uri = new URL("tailscale://tailnet/status");
+      const result = await tailnetStatusResource(uri);
+      const data = JSON.parse(result.contents[0].text);
+      assert.equal(data.auth?.mode, "apiKey");
+      // No OAuth-only fields leak onto an API-key summary.
+      assert.equal(data.auth.oauthScopes, undefined);
+      assert.equal(data.auth.oauthTailnet, undefined);
+    });
+
     it("devices fail, settings ok -> deviceCount null with errors.devices populated", async () => {
       globalThis.fetch = async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
@@ -858,6 +878,7 @@ describe("forced-approval and large-result tool sets", () => {
     assert.deepEqual(
       [...FORCED_APPROVAL_TOOLS],
       [
+        "tailscale_apply_acl",
         "tailscale_create_key",
         "tailscale_create_oauth_app",
         "tailscale_create_org_tailnet",
@@ -875,6 +896,7 @@ describe("forced-approval and large-result tool sets", () => {
         "tailscale_set_log_stream_config",
         "tailscale_update_acl",
         "tailscale_update_key",
+        "tailscale_update_oauth_app",
         "tailscale_update_tailnet_settings",
         "tailscale_update_user_role",
       ],
@@ -1018,7 +1040,7 @@ describe("the write surface each TAILSCALE_WRITE_GROUPS grant hands over", () =>
     assert.deepEqual(
       writesByGroup,
       {
-        acl: ["tailscale_update_acl"],
+        acl: ["tailscale_apply_acl", "tailscale_update_acl"],
         devices: [
           "tailscale_authorize_device",
           "tailscale_batch_update_posture_attributes",
@@ -1057,6 +1079,7 @@ describe("the write surface each TAILSCALE_WRITE_GROUPS grant hands over", () =>
           "tailscale_delete_key",
           "tailscale_delete_oauth_app",
           "tailscale_update_key",
+          "tailscale_update_oauth_app",
         ],
         "log-streaming": [
           "tailscale_create_aws_external_id",

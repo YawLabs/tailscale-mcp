@@ -109,6 +109,17 @@ function getAuthConfig(): AuthConfig {
     if (trimmedKey === "") {
       throw new Error("TAILSCALE_API_KEY is set but empty. Provide a valid API key.");
     }
+    // An auth key (tskey-auth-...) is for enrolling devices, not calling the
+    // admin API: it passes a non-empty check and then 401s on every call with
+    // an "expired or revoked" message that sends the operator to the wrong
+    // console page. Refuse it up front, at the same point the copy-paste
+    // whitespace and empty-value mistakes are caught.
+    if (trimmedKey.startsWith("tskey-auth-")) {
+      throw new Error(
+        "TAILSCALE_API_KEY holds an auth key (tskey-auth-...), which enrolls devices and cannot call the Tailscale admin API. " +
+          "Create an API access token (tskey-api-...) at https://console.tailscale.com/admin/settings/keys and set TAILSCALE_API_KEY to that.",
+      );
+    }
     return { kind: "apiKey", apiKey: trimmedKey };
   }
 
@@ -148,6 +159,20 @@ export function hasUsableCredentials(): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * The reason credentials are unusable, or null when they resolve. Lets startup
+ * print the specifics (empty key, an auth key pasted into TAILSCALE_API_KEY,
+ * half an OAuth pair) instead of a generic "not configured".
+ */
+export function getCredentialProblem(): string | null {
+  try {
+    getAuthConfig();
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
   }
 }
 
@@ -483,6 +508,34 @@ export function getEffectiveTailnet(): string {
  */
 export function isOAuthInUse(): boolean {
   return process.env.TAILSCALE_API_KEY === undefined;
+}
+
+export interface AuthSummary {
+  mode: "apiKey" | "oauth" | "none";
+  /** The scopes requested on the OAuth token exchange, when TAILSCALE_OAUTH_SCOPES is set. */
+  oauthScopes?: string;
+  /** Present only under OAuth when TAILSCALE_OAUTH_TAILNET targets an API-only tailnet. */
+  oauthTailnet?: string;
+}
+
+/**
+ * Which credential the server will use, by the same precedence as getAuthConfig
+ * (an API key wins whenever TAILSCALE_API_KEY is set at all). Does not validate
+ * the credential -- never throws -- so status can report it even when the key is
+ * malformed; the first real call is what surfaces a bad value.
+ */
+export function getAuthSummary(): AuthSummary {
+  if (process.env.TAILSCALE_API_KEY !== undefined) return { mode: "apiKey" };
+  const hasOAuth =
+    (process.env.TAILSCALE_OAUTH_CLIENT_ID ?? "").trim() !== "" ||
+    (process.env.TAILSCALE_OAUTH_CLIENT_SECRET ?? "").trim() !== "";
+  if (!hasOAuth) return { mode: "none" };
+  const summary: AuthSummary = { mode: "oauth" };
+  const scopes = getOAuthScopes();
+  if (scopes) summary.oauthScopes = scopes;
+  const oauthTailnet = getOAuthTailnet();
+  if (oauthTailnet) summary.oauthTailnet = oauthTailnet;
+  return summary;
 }
 
 /**
@@ -1200,6 +1253,20 @@ function describeBudgetExhaustion(
 }
 
 /**
+ * One-line diagnosis for a 404: name the tailnet the request was addressed to,
+ * and say that Tailscale also answers 404 when the credential cannot see the
+ * resource. Without it "not found" leaves the caller guessing between a wrong id
+ * and a wrong TAILSCALE_TAILNET / scope.
+ */
+function annotateNotFound(error: string, status: number, path: string): string {
+  if (status !== 404) return error;
+  const effective = getEffectiveTailnet();
+  const credential = effective === "-" || effective === "" ? "the credential's own tailnet" : `tailnet "${effective}"`;
+  const base = error || `HTTP 404`;
+  return `${base} (404 in ${credential}: the id does not exist there, or the credential cannot see it -- check the id and TAILSCALE_TAILNET; ${path})`;
+}
+
+/**
  * Annotate the final error of a DELETE that retried past an ambiguous attempt
  * and then saw a 404.
  *
@@ -1433,6 +1500,10 @@ export async function apiRequest<T = unknown>(
     let priorRateLimited = false;
     const withRateLimitNote = (error: string): string =>
       priorRateLimited ? `${error} (an earlier attempt was rate-limited: HTTP 429)` : error;
+    // How many attempts this call actually sent. Used to word an exhausted 429:
+    // the bare API body ("rate limited") never says the client retried, how
+    // long it waited in total, or that the rate limit is what it is looking at.
+    let attemptsMade = 0;
     // The ceiling this call is measured against. It starts at the operator's
     // budget and tightens to the gateway share for good once this call decides
     // to retry past a 502/503/504 -- from that point the whole chain, including
@@ -1440,6 +1511,7 @@ export async function apiRequest<T = unknown>(
     // call that never sees a gateway 5xx keeps the full budget.
     let budgetMs = requestBudgetMs;
     for (let attempt = 0; attempt <= MAX_429_RETRIES; attempt++) {
+      attemptsMade++;
       // Top-of-loop cancellation check: covers a client abort that landed
       // while queued, during auth, or during an abortable backoff sleep -- the
       // sleep resolves early and this is the single return path for it.
@@ -1632,7 +1704,9 @@ export async function apiRequest<T = unknown>(
           const error =
             response.status === 401 || response.status === 403
               ? formatAuthError(response.status as 401 | 403, rawBody)
-              : extractErrorMessage(rawBody);
+              : response.status === 404
+                ? annotateNotFound(extractErrorMessage(rawBody), response.status, path)
+                : extractErrorMessage(rawBody);
           return {
             ok: false,
             status: response.status,
@@ -1649,11 +1723,17 @@ export async function apiRequest<T = unknown>(
         const error =
           response.status === 401 || response.status === 403
             ? formatAuthError(response.status as 401 | 403, errorBody)
-            : extractErrorMessage(errorBody);
+            : response.status === 404
+              ? annotateNotFound(extractErrorMessage(errorBody), response.status, path)
+              : extractErrorMessage(errorBody);
+        const finalError =
+          response.status === 429
+            ? `${error} (rate limited: gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} -- wait and retry, or set TAILSCALE_MAX_CONCURRENT to cap requests in flight)`
+            : error;
         return {
           ok: false,
           status: response.status,
-          error: annotateAmbiguousDelete(error, response.status, method, priorGatewayStatus, priorTransportError),
+          error: annotateAmbiguousDelete(finalError, response.status, method, priorGatewayStatus, priorTransportError),
           etag,
         };
       }

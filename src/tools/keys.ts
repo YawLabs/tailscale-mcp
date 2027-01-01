@@ -9,12 +9,23 @@ import {
   validateAndSanitizeDescription,
   validateTags,
 } from "../api.js";
+import { dryRunResponse } from "../dry-run.js";
+
+const MS_PER_DAY = 86_400_000;
+
+type JsonRecord = Record<string, unknown>;
+
+// True for a plain JSON object (not null, not an array). Same helper as
+// dns.ts's read-merge, kept local because this package has no shared home for it.
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export const keyTools = [
   {
     name: "tailscale_list_keys",
     description:
-      "List keys in your tailnet: auth keys, API access tokens, OAuth clients and federated identities. Without 'all', what comes back depends on the credential this server runs on -- a user-owned API key sees only that user's keys (including the API access token the server itself is using, keyType 'api'); an OAuth-client token sees the tailnet's OAuth clients; a federated-identity token sees its federated identities. Set 'all' to true for the tailnet-wide list (needs the matching :read scopes; only 'all:read' and 'all' return every API access token).",
+      "List keys in your tailnet: auth keys, API access tokens, OAuth clients and federated identities. Without 'all', what comes back depends on the credential this server runs on -- a user-owned API key sees only that user's keys (including the API access token the server itself is using, keyType 'api'); an OAuth-client token sees the tailnet's OAuth clients; a federated-identity token sees its federated identities. Set 'all' to true for the tailnet-wide list (needs the matching :read scopes; only 'all:read' and 'all' return every API access token).\n\nOptional client-side filters applied here, after the response arrives (the request itself is still just `?all=true` when 'all' is set): 'keyType' keeps only keys of that type; 'includeInvalid' (default false) drops keys flagged `invalid: true` or `revoked: true`; 'expiringWithinDays' keeps only keys whose `expires` timestamp falls within the next N days -- keys with no `expires` (they never expire) and keys already past `expires` are dropped, so this finds credentials about to lapse, not ones already dead. Supplying any one of the three turns filtering on, and the response then reports `keys` (filtered), `filtersApplied`, `totalBefore` and `totalAfter` alongside the original body. With no filter supplied the API body is returned unchanged.",
     annotations: {
       title: "List keys",
       readOnlyHint: true,
@@ -27,10 +38,76 @@ export const keyTools = [
         .boolean()
         .optional()
         .describe("When true, list keys tailnet-wide instead of the credential-dependent default set. Default: false"),
+      keyType: z
+        .enum(["auth", "client", "federated", "api"])
+        .optional()
+        .describe(
+          "Client-side filter: keep only keys of this type ('auth', 'client', 'federated', or 'api' for personal API access tokens). The request still asks the API for every key.",
+        ),
+      includeInvalid: z
+        .boolean()
+        .optional()
+        .describe(
+          "Client-side filter: when true, keep keys flagged `invalid: true` or `revoked: true`. Default false once any filter is in use -- expired or revoked keys are dropped. Supplying this flag on its own turns filtering on.",
+        ),
+      expiringWithinDays: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe(
+          "Client-side filter: keep only keys whose `expires` timestamp falls between now and N days from now. Keys with no `expires` (they never expire) and keys already expired are dropped.",
+        ),
     }),
-    handler: async (input: { all?: boolean }) => {
+    handler: async (input: {
+      all?: boolean;
+      keyType?: "auth" | "client" | "federated" | "api";
+      includeInvalid?: boolean;
+      expiringWithinDays?: number;
+    }) => {
       const qs = input.all ? "?all=true" : "";
-      return apiGet(`/tailnet/${tailnetSegment()}/keys${qs}`);
+      const res = await apiGet(`/tailnet/${tailnetSegment()}/keys${qs}`);
+      // Filtering is opt-in: with none of the three filters supplied the API
+      // body is returned untouched, so an unfiltered call sees exactly what
+      // Tailscale sent. A failed GET returns its envelope as-is too.
+      const filtering =
+        input.keyType !== undefined || input.includeInvalid !== undefined || input.expiringWithinDays !== undefined;
+      if (!filtering || !res.ok) return res;
+      const body = res.data;
+      // Nothing recognizable to filter (no data, or no `keys` array): return
+      // the response unchanged rather than inventing an empty filtered list.
+      if (!isRecord(body) || !Array.isArray(body.keys)) return res;
+      const keys = body.keys;
+      const includeInvalid = input.includeInvalid ?? false;
+      const now = Date.now();
+      const cutoff = input.expiringWithinDays === undefined ? undefined : now + input.expiringWithinDays * MS_PER_DAY;
+      const filtered = keys.filter((entry) => {
+        const key: Record<string, unknown> = isRecord(entry) ? entry : {};
+        if (input.keyType !== undefined && key.keyType !== input.keyType) return false;
+        if (!includeInvalid && (key.invalid === true || key.revoked === true)) return false;
+        if (cutoff !== undefined) {
+          const expires = typeof key.expires === "string" ? Date.parse(key.expires) : Number.NaN;
+          // No (parseable) expires means the key never expires: not "expiring
+          // within N days". Past expires is already dead, not about to lapse.
+          if (Number.isNaN(expires) || expires <= now || expires > cutoff) return false;
+        }
+        return true;
+      });
+      // Record what was actually applied, including the includeInvalid default,
+      // so a caller can tell why keys disappeared.
+      const filtersApplied: Record<string, unknown> = { includeInvalid };
+      if (input.keyType !== undefined) filtersApplied.keyType = input.keyType;
+      if (input.expiringWithinDays !== undefined) filtersApplied.expiringWithinDays = input.expiringWithinDays;
+      return {
+        ...res,
+        data: {
+          ...body,
+          keys: filtered,
+          filtersApplied,
+          totalBefore: keys.length,
+          totalAfter: filtered.length,
+        },
+      };
     },
   },
   {
@@ -231,9 +308,25 @@ export const keyTools = [
         .trim()
         .min(1)
         .describe("The key ID to delete (auth key, API access token, OAuth client, or federated identity)"),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe(
+          "Validate the id and report the request that would be sent without issuing the DELETE. Default false.",
+        ),
     }),
-    handler: async (input: { keyId: string }) => {
-      return apiDelete(`/tailnet/${tailnetSegment()}/keys/${encPath(input.keyId)}`);
+    handler: async (input: { keyId: string; dryRun?: boolean }) => {
+      const path = `/tailnet/${tailnetSegment()}/keys/${encPath(input.keyId)}`;
+      // encPath runs above, before the dry-run branch, so a dry run refuses the
+      // same unusable ids the real DELETE would.
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_delete_key", {
+          keyId: input.keyId,
+          action: "delete key",
+          wouldSend: `DELETE ${path}`,
+        });
+      }
+      return apiDelete(path);
     },
   },
   {
@@ -438,6 +531,111 @@ export const keyTools = [
     },
   },
   {
+    name: "tailscale_update_oauth_app",
+    description:
+      "Update an OAuth App's configuration (name, description, redirect URIs, scopes, allowed node attributes) by its app ID. Reads the current app first and overlays only the fields you supply onto it, then PUTs the merged whole back, so fields you omit are kept. If that read fails, its error envelope is returned and no update is sent; if the read succeeds but is unusable (no redirect URIs and no scopes in the response), it also refuses with an ok:false error and sends nothing, rather than PUTting a sparse body that clears the omitted fields. The request body sends `redirectUris` (the name Tailscale's device-provisioning docs use); the response reports it as `redirectURIs`, and the current value is read from whichever spelling the app carries. The client secret is not editable here and is not returned. Widening `scopes` or `allowedNodeAttributes` grants the app more than it had -- re-check what the third party should be able to provision.",
+    annotations: {
+      title: "Update OAuth app",
+      readOnlyHint: false,
+      // Can widen an existing app's scopes or allowed node attributes.
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: z.object({
+      appId: z.string().trim().min(1).describe("The OAuth app ID to update (see tailscale_list_oauth_apps)"),
+      name: z.string().trim().min(1).optional().describe("Updated name for the OAuth app, shown on the consent screen"),
+      description: z.string().optional().describe("Updated description for the OAuth app"),
+      redirectUris: z
+        .array(z.url())
+        .min(1)
+        .optional()
+        .describe(
+          "Updated allowed redirect URIs for the authorization-code flow (e.g. ['https://example.com/callback'])",
+        ),
+      scopes: z
+        .array(z.string())
+        .min(1)
+        .optional()
+        .describe(
+          "Updated scopes to grant. Use 'auth_keys:create:once', the scope the device-provisioning guide documents; the API reference's example shows 'auth_keys:create'. Not restricted here.",
+        ),
+      allowedNodeAttributes: z
+        .array(z.string())
+        .optional()
+        .describe("Updated node attributes the app may request when provisioning a device"),
+    }),
+    handler: async (input: {
+      appId: string;
+      name?: string;
+      description?: string;
+      redirectUris?: string[];
+      scopes?: string[];
+      allowedNodeAttributes?: string[];
+    }) => {
+      const supplied: Record<string, unknown> = {};
+      if (input.name !== undefined) supplied.name = input.name;
+      if (input.description !== undefined) supplied.description = input.description;
+      if (input.redirectUris !== undefined) supplied.redirectUris = input.redirectUris;
+      if (input.scopes !== undefined) supplied.scopes = input.scopes;
+      if (input.allowedNodeAttributes !== undefined) supplied.allowedNodeAttributes = input.allowedNodeAttributes;
+      if (Object.keys(supplied).length === 0) {
+        throw new Error(
+          "No fields to update. Provide at least one of: name, description, redirectUris, scopes, allowedNodeAttributes.",
+        );
+      }
+      const path = `/tailnet/${tailnetSegment()}/oauth-apps/${encPath(input.appId)}`;
+      // PUT replaces the app's configuration, so a sparse body would clear what
+      // it omits. Read the current app first and overlay the caller's fields,
+      // the same read-merge-PUT shape as tailscale_update_service. A failed read
+      // returns its envelope with a note that nothing was sent rather than risk
+      // a partial write.
+      const current = await apiGet(path);
+      if (!current.ok) {
+        return {
+          ok: false,
+          status: current.status,
+          error:
+            `Could not read OAuth app ${input.appId} before updating: ${current.error || `HTTP ${current.status}`}. ` +
+            "No update was sent.",
+        };
+      }
+      // Fail closed on an unusable read. apiRequest returns ok:true with no
+      // `data` for an empty 2xx body; merging against {} would PUT a sparse
+      // body that clears every field the caller omitted. A genuine app always
+      // carries name, a redirect-URI list (either spelling) and scopes.
+      // "Usable" means an actual list: a present-but-null redirectURIs (which a
+      // GET can return) is not a baseline to merge against -- `null ?? undefined`
+      // would send a sparse PUT that clears the omitted fields.
+      const currentData = current.data;
+      if (
+        !isRecord(currentData) ||
+        (!Array.isArray(currentData.redirectURIs) &&
+          !Array.isArray(currentData.redirectUris) &&
+          !Array.isArray(currentData.scopes))
+      ) {
+        return {
+          ok: false,
+          status: current.status,
+          error: `could not read OAuth app ${input.appId} to merge against (empty or unrecognised response; no redirect URIs or scopes present), so no update was sent`,
+        };
+      }
+      const currentApp = currentData;
+      const putBody: Record<string, unknown> = {};
+      // `redirectUris` in the request, `redirectURIs` in the response -- per
+      // Tailscale's device-provisioning docs (checked 2026-12), so read the
+      // current value from either spelling and send the request-side one.
+      const currentRedirects = currentApp.redirectURIs ?? currentApp.redirectUris;
+      for (const field of ["name", "description", "scopes", "allowedNodeAttributes"] as const) {
+        const value = supplied[field] !== undefined ? supplied[field] : currentApp[field];
+        if (value !== undefined) putBody[field] = value;
+      }
+      const redirectUris = supplied.redirectUris !== undefined ? supplied.redirectUris : currentRedirects;
+      if (redirectUris !== undefined) putBody.redirectUris = redirectUris;
+      return apiPut(path, putBody);
+    },
+  },
+  {
     name: "tailscale_delete_oauth_app",
     description:
       "Delete an OAuth App (Tailscale alpha). This is irreversible: the app's client secret stops working immediately and any integration using it loses its device-enrollment path, so no further device can be authorized through it. Devices already enrolled stay in the tailnet, exactly as they do when the auth key that added them is deleted. The list-OAuth-apps tool returns the id.",
@@ -456,9 +654,25 @@ export const keyTools = [
       // app is already gone. Trimming at the schema makes it a validation error
       // instead.
       appId: z.string().trim().min(1).describe("The OAuth app ID to delete (see tailscale_list_oauth_apps)"),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe(
+          "Validate the id and report the request that would be sent without issuing the DELETE. Default false.",
+        ),
     }),
-    handler: async (input: { appId: string }) => {
-      return apiDelete(`/tailnet/${tailnetSegment()}/oauth-apps/${encPath(input.appId)}`);
+    handler: async (input: { appId: string; dryRun?: boolean }) => {
+      const path = `/tailnet/${tailnetSegment()}/oauth-apps/${encPath(input.appId)}`;
+      // encPath runs above, before the dry-run branch, so a dry run refuses the
+      // same unusable ids the real DELETE would.
+      if (input.dryRun === true) {
+        return dryRunResponse("tailscale_delete_oauth_app", {
+          appId: input.appId,
+          action: "delete oauth app",
+          wouldSend: `DELETE ${path}`,
+        });
+      }
+      return apiDelete(path);
     },
   },
 ] as const;

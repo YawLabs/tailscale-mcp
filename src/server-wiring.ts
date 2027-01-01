@@ -1,5 +1,5 @@
 import type { ZodObject, ZodRawShape } from "zod";
-import { apiGet, getTailnet, tailnetSegment } from "./api.js";
+import { apiGet, getAuthSummary, getTailnet, tailnetSegment } from "./api.js";
 import { envFlagOn } from "./env-flag.js";
 import { runWithRequestSignal } from "./request-context.js";
 import { aclTools } from "./tools/acl.js";
@@ -140,6 +140,7 @@ export type Tool = {
  * exists to catch.
  */
 export const FORCED_APPROVAL_TOOLS: readonly string[] = [
+  "tailscale_apply_acl",
   "tailscale_create_key",
   "tailscale_create_oauth_app",
   "tailscale_create_org_tailnet",
@@ -157,6 +158,7 @@ export const FORCED_APPROVAL_TOOLS: readonly string[] = [
   "tailscale_set_log_stream_config",
   "tailscale_update_acl",
   "tailscale_update_key",
+  "tailscale_update_oauth_app",
   "tailscale_update_tailnet_settings",
   "tailscale_update_user_role",
 ];
@@ -506,7 +508,13 @@ function catchResourceErrors(
 
 export const tailnetStatusResource = catchResourceErrors("application/json", async (uri: URL) => {
   const [devicesRes, settingsRes] = await fetchTailnetStatusInputs();
-  const data = composeTailnetStatusData(devicesRes, settingsRes, { tailnet: getTailnet() });
+  // `auth` mirrors the tailscale_status tool's data.auth (tools/status.ts): both
+  // surfaces share composeTailnetStatusData, so the resource must report the
+  // credential mode rather than omitting a field the tool exposes.
+  const data = composeTailnetStatusData(devicesRes, settingsRes, {
+    tailnet: getTailnet(),
+    auth: getAuthSummary(),
+  });
   return { contents: [{ uri: uri.href, text: JSON.stringify(data, null, 2), mimeType: "application/json" }] };
 });
 

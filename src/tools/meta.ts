@@ -90,6 +90,23 @@ interface GroupReport {
   available: number;
   writes: number;
   writesAvailable: number;
+  /**
+   * Sorted names of this group's AVAILABLE tools -- the ones registered on this
+   * server right now and callable as tools/call. A tool the group defines but the
+   * server withheld is NOT here; it shows up in `withheldToolNames`. Empty for an
+   * unavailable group. Names are the full registered tool names
+   * (`tailscale_list_devices`) -- the same strings `explainTool` matches
+   * against, and the ones callable as tools/call.
+   */
+  toolNames: string[];
+  /**
+   * Sorted names this group defines but did NOT register -- withheld by the load
+   * filter, the write gate, readonly mode or the local-CLI opt-in. Present only
+   * when non-empty and always disjoint from `toolNames` (a name is served or
+   * withheld, never both), so an absent field means nothing in this group is
+   * withheld. The union of the two is the group's `tools` count.
+   */
+  withheldToolNames?: string[];
   /** Absent when status is "full". */
   reason?: string;
   /** Absent when status is "full". The exact env change, not a gesture at one. */
@@ -257,12 +274,18 @@ export function buildGroupReports(state: CatalogState): GroupReport[] {
     const writes = tools.filter((t) => t.annotations.readOnlyHint !== true);
     const writesAvailable = writes.filter((t) => state.registeredNames.has(t.name));
 
+    // Sorted names, so a report is stable across registry orderings. `withheld`
+    // is the complement of `available` within the group, so it can never overlap
+    // and is omitted entirely when empty (nothing withheld).
+    const withheld = tools.filter((t) => !state.registeredNames.has(t.name));
     const base = {
       group,
       tools: tools.length,
       available: available.length,
       writes: writes.length,
       writesAvailable: writesAvailable.length,
+      toolNames: available.map((t) => t.name).sort(),
+      ...(withheld.length > 0 ? { withheldToolNames: withheld.map((t) => t.name).sort() } : {}),
     };
 
     if (available.length === 0) {
@@ -366,7 +389,7 @@ export function buildMetaTools(state: CatalogState): ReadonlyArray<MetaTool> {
       description:
         "Explain which of this server's tools are available and why. Call this FIRST when a Tailscale tool you expected is missing, instead of assuming the capability does not exist -- tools can be withheld by configuration, and the fix is usually one environment variable. " +
         "Pass `toolName` to ask about one specific tool (its full registered name, as tools/list shows it): the answer distinguishes 'no such tool exists' -- where you should find another approach -- from 'it exists but its group is not loaded' and 'it exists and loaded but writes are withheld there', both of which the operator can enable and neither of which you should work around. " +
-        "With no arguments it lists every group with its availability and, where something is withheld, the exact environment change that would restore it. Always available regardless of filters.",
+        "With no arguments it lists every group with its availability and, where something is withheld, the exact environment change that would restore it. Each group report includes the names of its callable tools (`toolNames`, sorted) plus, when some are withheld, the names that are withheld (`withheldToolNames`), so 'what can I do with DNS?' is answerable in this one call without guessing or probing. Always available regardless of filters.",
       annotations: {
         title: "Explain available tools",
         readOnlyHint: true,

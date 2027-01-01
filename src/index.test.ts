@@ -92,11 +92,29 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string };
 }
 
+/** An advertised prompt from prompts/list. */
+interface McpPrompt {
+  name: string;
+  title?: string;
+  description?: string;
+}
+
+/** One message from a prompts/get response (the parts these tests read). */
+interface McpPromptMessage {
+  role?: string;
+  content?: { type?: string; text?: string };
+}
+
 /** What one MCP session hands back to the assertions below. */
 interface McpSession {
   serverInfo: { name?: string; version?: string };
+  /** Server-level orientation from the initialize result, untouched. */
+  instructions?: string;
   tools: Array<{ name: string; title?: string; _meta?: Record<string, unknown> }>;
   resources: Array<{ name: string; uri: string; mimeType?: string }>;
+  prompts: McpPrompt[];
+  /** prompts/get messages, keyed by prompt name (fetched for every advertised prompt). */
+  promptMessages: Record<string, McpPromptMessage[]>;
 }
 
 /**
@@ -201,13 +219,33 @@ async function conductMcpSession(extraEnv: Record<string, string>): Promise<McpS
     } catch (err) {
       if (!/Method not found/.test(err instanceof Error ? err.message : String(err))) throw err;
     }
+    // Prompts follow the same capability logic as resources: with no prompt
+    // registered the SDK omits the prompts capability and prompts/list answers
+    // Method not found, which is the empty list rather than a failure.
+    let prompts: Record<string, unknown> = {};
+    try {
+      prompts = await request("prompts/list");
+    } catch (err) {
+      if (!/Method not found/.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
+    const advertised = (prompts.prompts as McpPrompt[] | undefined) ?? [];
+    // prompts/get for every advertised prompt, so a test can assert on the
+    // message text the client actually receives rather than only on the name.
+    const promptMessages: Record<string, McpPromptMessage[]> = {};
+    for (const prompt of advertised) {
+      const got = await request("prompts/get", { name: prompt.name });
+      promptMessages[prompt.name] = (got.messages as McpPromptMessage[] | undefined) ?? [];
+    }
     // Cast then default, rather than defaulting an `unknown` and casting the
     // union: these fields come off a JSON-RPC result bag typed as
     // Record<string, unknown>, and the assertions are what actually check them.
     return {
       serverInfo: (init.serverInfo as McpSession["serverInfo"] | undefined) ?? {},
+      instructions: typeof init.instructions === "string" ? init.instructions : undefined,
       tools: (tools.tools as McpSession["tools"] | undefined) ?? [],
       resources: (resources.resources as McpSession["resources"] | undefined) ?? [],
+      prompts: advertised,
+      promptMessages,
     };
   } finally {
     // Unlike captureStartup this child may be mid-request when we get here (a
@@ -568,6 +606,103 @@ describe("tailnet mismatch warning at startup", () => {
   });
 });
 
+describe("auth configuration at startup", () => {
+  // index.ts used to print only the ready banner and wait for the first tool
+  // call to fail. These pin the startup diagnosis: the generic line with no
+  // creds, the specific reason in parentheses when a value is set but unusable,
+  // and silence when the credential resolves. The wording depends on the
+  // credential resolution rules in api.ts (trimmed, API key wins), so a change
+  // there that disagrees with raw env truthiness shows up here.
+
+  it("says auth is not configured when no credential is set", async () => {
+    const stderr = await captureStartup({});
+    assert.match(stderr, /auth not configured -- set TAILSCALE_API_KEY \(tskey-api-\.\.\.\)/);
+    assert.match(stderr, /or TAILSCALE_OAUTH_CLIENT_ID and TAILSCALE_OAUTH_CLIENT_SECRET/);
+    // The parenthetical is the specific reason; with nothing set at all it
+    // names the no-credentials case (and, on Windows, the cmd-vs-bash hint).
+    assert.match(stderr, /\(No Tailscale credentials configured\./);
+    // Still a banner, not a fatal: the server keeps serving so the catalog can
+    // explain the failure.
+    assert.match(stderr, /ready \(\d+ tools \+ catalog\)/);
+  });
+
+  it("names the specific problem in parentheses for a whitespace-only key", async () => {
+    // The placeholder shape operators hit first. "auth not configured" alone
+    // would suggest they never set anything; the detail says the value is there
+    // and empty.
+    const stderr = await captureStartup({ TAILSCALE_API_KEY: "   " });
+    assert.match(stderr, /auth not configured/);
+    assert.match(
+      stderr,
+      /\(TAILSCALE_API_KEY is set but empty\. Provide a valid API key\.\)/,
+      `expected the empty-key detail, got: ${JSON.stringify(stderr)}`,
+    );
+  });
+
+  it("names the auth-key problem when an auth key is pasted into TAILSCALE_API_KEY", async () => {
+    // An auth key enrolls devices and cannot call the admin API. At startup the
+    // operator gets the diagnosis before the first 401, naming the shape they
+    // pasted and the shape to use instead.
+    const stderr = await captureStartup({ TAILSCALE_API_KEY: "tskey-auth-abc" });
+    assert.match(stderr, /auth not configured/);
+    assert.match(stderr, /holds an auth key \(tskey-auth-\.\.\.\)/);
+    assert.match(stderr, /Create an API access token \(tskey-api-\.\.\.\)/);
+  });
+
+  it("says nothing about auth when the credential resolves", async () => {
+    const stderr = await captureStartup({ ...API_KEY });
+    assert.ok(
+      !/auth not configured/.test(stderr),
+      `a resolved credential must not be reported as unconfigured: ${JSON.stringify(stderr)}`,
+    );
+    assert.ok(!/TAILSCALE_API_KEY is set but empty/.test(stderr), stderr);
+  });
+});
+
+describe("local-cli group warning at startup", () => {
+  // TAILSCALE_LOCAL_CLI=1 registers the group, but TAILSCALE_PROFILE (or a
+  // TAILSCALE_TOOLS list that leaves it out) intersects it back out while the
+  // banner still says local-cli=on. Without this line the operator believes the
+  // CLI tools are served while none are.
+
+  it("warns when a profile removes the opted-in local-cli group", async () => {
+    const stderr = await captureStartup({
+      ...API_KEY,
+      TAILSCALE_LOCAL_CLI: "1",
+      TAILSCALE_PROFILE: "core",
+    });
+    assert.match(stderr, /local-cli=on/, "the banner still claims the group is on");
+    assert.match(
+      stderr,
+      /TAILSCALE_LOCAL_CLI is enabled but the load filter \(TAILSCALE_PROFILE\/TAILSCALE_TOOLS\) removed the local-cli group, so no local CLI tools are served\./,
+    );
+    assert.match(stderr, /Add local-cli to TAILSCALE_TOOLS or use TAILSCALE_PROFILE=full to keep them\./);
+  });
+
+  it("stays silent when TAILSCALE_TOOLS includes local-cli alongside other groups", async () => {
+    const stderr = await captureStartup({
+      ...API_KEY,
+      TAILSCALE_LOCAL_CLI: "1",
+      TAILSCALE_TOOLS: "local-cli,devices",
+    });
+    assert.match(stderr, /local-cli=on/);
+    assert.match(stderr, /groups=local-cli,devices/);
+    assert.ok(
+      !/removed the local-cli group/.test(stderr),
+      `the group IS served, so no warning: ${JSON.stringify(stderr)}`,
+    );
+  });
+
+  it("stays silent when the opt-in is off, even though a profile excludes it", async () => {
+    // Without the opt-in the group was never registered, so there is nothing
+    // for the profile to have removed; a warning here would tell the operator
+    // to fix a filter for a group they never asked for.
+    const stderr = await captureStartup({ ...API_KEY, TAILSCALE_PROFILE: "core" });
+    assert.match(stderr, /profile=core/);
+    assert.ok(!/local-cli/.test(stderr), `no local-cli mention without the opt-in: ${JSON.stringify(stderr)}`);
+  });
+});
+
 describe("MCP protocol surface", () => {
   // No other test in this repo speaks MCP, which left index.ts's registration
   // block -- the four resource URI + mimeType bindings and the tool
@@ -613,6 +748,51 @@ describe("MCP protocol surface", () => {
       session.tools.map((t) => t.name).sort(),
       [...registryToolNames({}), "tailscale_tool_groups"].sort(),
       "tools/list disagrees with the tool registry plus the always-on catalog",
+    );
+  });
+
+  it("sends server instructions in initialize that point at the two orientation tools", async () => {
+    // The instructions string is the only server-level orientation an agent
+    // gets before reading tool descriptions; nothing else in the repo reads it,
+    // so a deleted or truncated value would pass every other test.
+    const session = await conductMcpSession({ ...API_KEY });
+    assert.equal(typeof session.instructions, "string");
+    const instructions = session.instructions ?? "";
+    assert.ok(instructions.length > 0, "initialize.instructions must be a non-empty string");
+    assert.match(instructions, /tailscale_status/, "must point at the status tool first");
+    assert.match(instructions, /tailscale_tool_groups/, "must name the catalog for withheld tools");
+    assert.equal(
+      instructions,
+      "Manage a Tailscale tailnet through the v2 admin API. Start with tailscale_status to confirm credentials and see the resolved tailnet. " +
+        "'deviceId' parameters take the device's nodeId (e.g. nPM2KNuedB21DEVEL) from tailscale_list_devices; the numeric id also works. " +
+        "If a Tailscale tool you expected is absent, call tailscale_tool_groups to check whether it is withheld by this server's configuration rather than assuming it does not exist. " +
+        "For ACL changes prefer tailscale_apply_acl, which validates and checks who loses access before writing. Read-only tools never mutate the tailnet.",
+      "the initialize instructions drifted from what index.ts sets",
+    );
+  });
+
+  it("advertises the tailnet_health_check prompt and serves its message with the tools to call", async () => {
+    // Prompts are user-invoked, so they cost nothing in tools/list -- but the
+    // registration is the only place a client learns the prompt exists, and
+    // its message text is what a client actually sends. Neither was read by
+    // any test before this one.
+    const session = await conductMcpSession({ ...API_KEY });
+    const prompt = session.prompts.find((p) => p.name === "tailnet_health_check");
+    assert.ok(prompt, `prompts/list must advertise tailnet_health_check, got: ${JSON.stringify(session.prompts)}`);
+    assert.equal(prompt.title, "Tailnet health check");
+    assert.match(prompt.description ?? "", /Read-only\.?$/);
+
+    const messages = session.promptMessages.tailnet_health_check ?? [];
+    assert.ok(messages.length >= 1, "prompts/get must return at least one message");
+    assert.equal(messages[0].role, "user");
+    assert.equal(messages[0].content?.type, "text");
+    const text = messages[0].content?.text ?? "";
+    assert.match(text, /tailscale_status/, `the prompt body must name tailscale_status: ${text}`);
+    assert.match(text, /tailscale_find_devices/, `the prompt body must name tailscale_find_devices: ${text}`);
+    // The order the prompt prescribes matters: status first, then discovery.
+    assert.ok(
+      text.indexOf("tailscale_status") < text.indexOf("tailscale_find_devices"),
+      `expected status before find_devices in: ${text}`,
     );
   });
 
